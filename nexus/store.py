@@ -12,6 +12,7 @@ from typing import Any
 from .redaction import redact_text
 
 VALID_PROVIDERS = {"claude", "codex", "antigravity"}
+VALID_ORIGINS = ("codex", "antigravity", "claude", "local")
 VALID_TASK_STATUSES = {"planned", "ready", "leased", "running", "review", "done", "blocked", "cancelled"}
 VALID_PROVIDER_STATES = {
     "unknown",
@@ -58,6 +59,11 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "pause_all": False,
     "emergency_stop": False,
 }
+
+
+def default_database_path() -> Path:
+    """Where the loopback coordinator keeps its SQLite ledger (shared by the server and the CLI helpers)."""
+    return Path.home() / ".nexus" / "runtime" / "coordinator.sqlite3"
 
 
 def utc_now() -> str:
@@ -267,6 +273,37 @@ class Store:
             for k, v in DEFAULT_SETTINGS.items():
                 db.execute("INSERT OR IGNORE INTO settings (key, value_json) VALUES (?, ?)", (k, json.dumps(v)))
 
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS workspace_roots (
+                    path_key TEXT PRIMARY KEY,
+                    path TEXT NOT NULL,
+                    origin TEXT NOT NULL DEFAULT 'local',
+                    source TEXT NOT NULL DEFAULT 'user',
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    added_at TEXT NOT NULL,
+                    last_scanned_at TEXT
+                )"""
+            )
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS project_manifests (
+                    project_id TEXT PRIMARY KEY,
+                    root_key TEXT NOT NULL UNIQUE,
+                    scan_root_key TEXT NOT NULL DEFAULT '',
+                    name TEXT NOT NULL,
+                    root_path TEXT NOT NULL,
+                    origin_source TEXT NOT NULL DEFAULT 'local',
+                    git_branch TEXT,
+                    git_remote TEXT,
+                    is_dirty INTEGER,
+                    detected_stack_json TEXT NOT NULL DEFAULT '[]',
+                    markers_json TEXT NOT NULL DEFAULT '[]',
+                    summary TEXT NOT NULL DEFAULT '',
+                    worktrees_json TEXT NOT NULL DEFAULT '[]',
+                    is_self INTEGER NOT NULL DEFAULT 0,
+                    last_modified TEXT,
+                    indexed_at TEXT NOT NULL
+                )"""
+            )
             db.execute(
                 """CREATE TABLE IF NOT EXISTS audit_log (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -524,6 +561,176 @@ class Store:
         with closing(self.connect()) as db:
             row = db.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
         return dict(row) if row else None
+
+    # --- Shared project registry (workspace roots + project manifests) ---
+    def list_workspace_roots(self, *, include_disabled: bool = False) -> list[dict[str, Any]]:
+        with closing(self.connect()) as db:
+            rows = db.execute("SELECT * FROM workspace_roots ORDER BY added_at ASC, path ASC").fetchall()
+        out = []
+        for r in rows:
+            item = dict(r)
+            item["enabled"] = bool(item["enabled"])
+            if item["enabled"] or include_disabled:
+                out.append(item)
+        return out
+
+    def upsert_workspace_root(self, path_key: str, path: str, origin: str, source: str, *, enabled: bool = True) -> dict[str, Any]:
+        if origin not in VALID_ORIGINS:
+            raise ValueError(f"invalid origin: {origin}")
+        with closing(self.connect()) as db:
+            existing = db.execute("SELECT * FROM workspace_roots WHERE path_key = ?", (path_key,)).fetchone()
+            if existing:
+                db.execute(
+                    "UPDATE workspace_roots SET path = ?, origin = ?, enabled = ? WHERE path_key = ?",
+                    (path, origin, 1 if enabled else 0, path_key),
+                )
+            else:
+                db.execute(
+                    "INSERT INTO workspace_roots (path_key, path, origin, source, enabled, added_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    (path_key, path, origin, source, 1 if enabled else 0, utc_now()),
+                )
+            db.commit()
+            row = db.execute("SELECT * FROM workspace_roots WHERE path_key = ?", (path_key,)).fetchone()
+        item = dict(row)
+        item["enabled"] = bool(item["enabled"])
+        return item
+
+    def declare_workspace_roots(self, declared: list[tuple[str, str, str, str]]) -> None:
+        """Reconcile default/env roots: add missing ones (never re-enabling a root the user removed), drop stale ones."""
+        keep = {key for key, _p, _o, _s in declared}
+        with closing(self.connect()) as db:
+            for key, path, origin, source in declared:
+                db.execute(
+                    "INSERT OR IGNORE INTO workspace_roots (path_key, path, origin, source, enabled, added_at) VALUES (?, ?, ?, ?, 1, ?)",
+                    (key, path, origin, source, utc_now()),
+                )
+            stale = [
+                r["path_key"]
+                for r in db.execute("SELECT path_key FROM workspace_roots WHERE source IN ('default', 'env')").fetchall()
+                if r["path_key"] not in keep
+            ]
+            for key in stale:
+                db.execute("DELETE FROM workspace_roots WHERE path_key = ?", (key,))
+            db.commit()
+
+    def remove_workspace_root(self, path_key: str) -> bool:
+        """User roots are deleted; default/env roots are disabled so they stay removed across restarts."""
+        with closing(self.connect()) as db:
+            row = db.execute("SELECT source FROM workspace_roots WHERE path_key = ?", (path_key,)).fetchone()
+            if not row:
+                return False
+            if row["source"] == "user":
+                db.execute("DELETE FROM workspace_roots WHERE path_key = ?", (path_key,))
+            else:
+                db.execute("UPDATE workspace_roots SET enabled = 0 WHERE path_key = ?", (path_key,))
+            # Projects discovered through a removed root leave the registry with it (their ledger memory is kept).
+            db.execute("DELETE FROM project_manifests WHERE scan_root_key = ?", (path_key,))
+            db.commit()
+        return True
+
+    def touch_workspace_root(self, path_key: str) -> None:
+        with closing(self.connect()) as db:
+            db.execute("UPDATE workspace_roots SET last_scanned_at = ? WHERE path_key = ?", (utc_now(), path_key))
+            db.commit()
+
+    def replace_project_manifests(self, scan_root_key: str, manifests: list[dict[str, Any]]) -> None:
+        """Upsert the manifests found under one scan root and drop that root's manifests that are no longer present."""
+        now = utc_now()
+        seen_ids = [m["project_id"] for m in manifests]
+        with closing(self.connect()) as db:
+            for m in manifests:
+                db.execute(
+                    "DELETE FROM project_manifests WHERE root_key = ? AND project_id != ?", (m["root_key"], m["project_id"])
+                )
+                db.execute(
+                    """INSERT INTO project_manifests (
+                        project_id, root_key, scan_root_key, name, root_path, origin_source, git_branch, git_remote,
+                        is_dirty, detected_stack_json, markers_json, summary, worktrees_json, is_self, last_modified, indexed_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(project_id) DO UPDATE SET
+                        root_key = excluded.root_key, scan_root_key = excluded.scan_root_key, name = excluded.name,
+                        root_path = excluded.root_path, origin_source = excluded.origin_source,
+                        git_branch = excluded.git_branch, git_remote = excluded.git_remote, is_dirty = excluded.is_dirty,
+                        detected_stack_json = excluded.detected_stack_json, markers_json = excluded.markers_json,
+                        summary = excluded.summary, worktrees_json = excluded.worktrees_json, is_self = excluded.is_self,
+                        last_modified = excluded.last_modified, indexed_at = excluded.indexed_at""",
+                    (
+                        m["project_id"], m["root_key"], scan_root_key, m["name"], m["root_path"], m["origin_source"],
+                        m.get("git_branch"), m.get("git_remote"),
+                        None if m.get("is_dirty") is None else (1 if m["is_dirty"] else 0),
+                        json.dumps(m.get("detected_stack", [])), json.dumps(m.get("markers", [])), m.get("summary", ""),
+                        json.dumps(m.get("worktrees", [])), 1 if m.get("is_self") else 0, m.get("last_modified"), now,
+                    ),
+                )
+            if seen_ids:
+                marks = ",".join("?" for _ in seen_ids)
+                db.execute(
+                    f"DELETE FROM project_manifests WHERE scan_root_key = ? AND project_id NOT IN ({marks})",
+                    (scan_root_key, *seen_ids),
+                )
+            else:
+                db.execute("DELETE FROM project_manifests WHERE scan_root_key = ?", (scan_root_key,))
+            db.commit()
+
+    def _decode_manifest(self, row: sqlite3.Row) -> dict[str, Any]:
+        item = dict(row)
+        item["is_dirty"] = None if item["is_dirty"] is None else bool(item["is_dirty"])
+        item["is_self"] = bool(item["is_self"])
+        item["detected_stack"] = json.loads(item.pop("detected_stack_json") or "[]")
+        item["markers"] = json.loads(item.pop("markers_json") or "[]")
+        item["worktrees"] = json.loads(item.pop("worktrees_json") or "[]")
+        item.pop("scan_root_key", None)
+        return item
+
+    def _with_activity(self, item: dict[str, Any]) -> dict[str, Any]:
+        """Attach live task activity so every provider sees what the others just did."""
+        tasks = [t for t in self.list_tasks(item["project_id"])]
+        tasks.sort(key=lambda t: (t.get("updated_at") or "", t["id"]), reverse=True)
+        item["recent_tasks"] = [
+            {"id": t["id"], "provider": t["provider"], "status": t["status"], "objective": str(t["objective"])[:140]}
+            for t in tasks[:5]
+        ]
+        item["last_active_provider"] = tasks[0]["provider"] if tasks else None
+        return item
+
+    def list_project_manifests(
+        self, *, query: str | None = None, origin: str | None = None, stack: str | None = None, limit: int = 500
+    ) -> list[dict[str, Any]]:
+        with closing(self.connect()) as db:
+            rows = db.execute("SELECT * FROM project_manifests ORDER BY is_self DESC, last_modified DESC, name ASC").fetchall()
+        needle = (query or "").strip().lower()
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            m = self._decode_manifest(r)
+            if origin and m["origin_source"] != origin:
+                continue
+            if stack and stack.lower() not in [s.lower() for s in m["detected_stack"]]:
+                continue
+            if needle:
+                hay = " ".join([m["project_id"], m["name"], m["root_path"], m["summary"], " ".join(m["detected_stack"])]).lower()
+                if needle not in hay:
+                    continue
+            out.append(self._with_activity(m))
+            if len(out) >= max(1, limit):
+                break
+        return out
+
+    def get_project_manifest(self, project_id: str) -> dict[str, Any] | None:
+        with closing(self.connect()) as db:
+            row = db.execute("SELECT * FROM project_manifests WHERE project_id = ?", (project_id,)).fetchone()
+        return self._with_activity(self._decode_manifest(row)) if row else None
+
+    def count_project_manifests(self) -> int:
+        with closing(self.connect()) as db:
+            return int(db.execute("SELECT COUNT(*) FROM project_manifests").fetchone()[0])
+
+    def manifest_ids_by_root_key(self) -> dict[str, str]:
+        with closing(self.connect()) as db:
+            return {r["root_key"]: r["project_id"] for r in db.execute("SELECT root_key, project_id FROM project_manifests")}
+
+    def manifest_ids(self) -> set[str]:
+        with closing(self.connect()) as db:
+            return {r["project_id"] for r in db.execute("SELECT project_id FROM project_manifests")}
 
     # --- Providers ---
     def list_providers(self) -> list[dict[str, Any]]:

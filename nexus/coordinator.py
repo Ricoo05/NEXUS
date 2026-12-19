@@ -4,11 +4,13 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import secrets
+import threading
 from typing import Any
 
 from .adapters import AntigravityAdapter, ClaudeAdapter, CodexAdapter, SimulatedAdapter
 from .events_parser import parse_provider_stream
 from .failover import FailoverController
+from . import projects as projects_mod
 from .planning import Task as PlanTask, normalized_path, ready_candidates, scopes_overlap
 from .router import (
     compute_backoff_seconds,
@@ -50,6 +52,8 @@ class Coordinator:
             "codex": self.codex_adapter,
         }
         self.failover = FailoverController(self.store, provider_order)
+        self._scan_lock = threading.Lock()
+        projects_mod.ensure_declared_roots(self.store)
 
     @property
     def provider_order(self) -> tuple[str, ...]:
@@ -202,6 +206,46 @@ class Coordinator:
         self.store.audit("operator", "plan.submit", project_id, f"Created {len(created)} tasks from master prompt.")
         return created
 
+    # --- Shared cross-AI project registry ---
+    def rescan_projects(self, only_root: str | None = None) -> dict[str, Any]:
+        """Re-scan workspace roots into persisted Project Manifests. Only one scan runs at a time."""
+        if not self._scan_lock.acquire(blocking=False):
+            raise RuntimeError("scan_in_progress")
+        try:
+            report = projects_mod.rescan_workspace(self.store, only_root=only_root)
+        finally:
+            self._scan_lock.release()
+        self.store.add_event(
+            "projects.rescanned",
+            f"Workspace rescan: {report['total_projects']} projects across {len(report['roots'])} roots",
+        )
+        self.store.audit("operator", "projects.rescan", only_root or "all-roots", f"{report['total_projects']} projects")
+        return report
+
+    def project_context(self, project_id: str, *, task: dict[str, Any] | None = None) -> dict[str, Any]:
+        return projects_mod.build_context_packet(self.store, project_id, task=task)
+
+    def compose_task_prompt(self, task_id: str) -> str:
+        """The exact prompt any provider (claude, antigravity, codex) receives: shared context, takeover state, objective."""
+        task = self.store.get_task(task_id)
+        if task is None:
+            raise KeyError(task_id)
+        return projects_mod.compose_task_prompt(self.store, task)
+
+    def record_ledger(self, project_id: str, category: str, title: str, content: str, source: str) -> dict[str, Any]:
+        if category not in projects_mod.LEDGER_CATEGORIES:
+            raise ValueError(f"invalid ledger category: {category}")
+        return self.store.add_memory(project_id, category, title, content, source)
+
+    def sync_project_context(self, project_id: str, *, dry_run: bool = False, include_memory_file: bool = True) -> dict[str, Any]:
+        result = projects_mod.sync_shared_context(
+            self.store, project_id, dry_run=dry_run, include_memory_file=include_memory_file
+        )
+        if not dry_run:
+            self.store.audit("operator", "projects.sync_context", project_id, ",".join(result["changed"]) or "no changes")
+            self.store.add_event("projects.context_synced", f"Synced shared context for {project_id}: {result['changed'] or 'unchanged'}", project_id=project_id)
+        return result
+
     def run_simulated_step(self, *, lease_seconds: int = 60) -> list[dict[str, Any]]:
         """Deterministic scheduling + failover step for CI/tests using explicitly labeled simulated adapters."""
         if not self.simulated_adapters:
@@ -282,7 +326,7 @@ class Coordinator:
                 continue
 
             adapter = self.simulated_adapters[provider_id]
-            result = adapter.execute_simulated(tid, task["objective"])
+            result = adapter.execute_simulated(tid, projects_mod.compose_task_prompt(self.store, task))
             p_row = self.store.get_provider(provider_id)
             if result.status == "completed":
                 self.store.release_or_finish_lease(
@@ -301,10 +345,16 @@ class Coordinator:
                     provider=provider_id,
                     metadata={"simulated": True},
                 )
+                self.store.add_memory(
+                    task["project_id"], "completed", f"[{tid}] done by {provider_id}", task["objective"][:300], provider_id
+                )
                 outcomes.append({"task_id": tid, "provider": provider_id, "status": "done", "simulated": True})
             else:
                 err = result.error_class or "runtime_error"
                 new_retries = int(task["retries"]) + 1
+                self.store.add_memory(
+                    task["project_id"], "error", f"[{tid}] {provider_id}: {err}", f"{provider_id} reported {err}; routing to the next eligible provider.", provider_id
+                )
                 self.store.update_provider(
                     provider_id,
                     state=err if err in {"quota_exhausted", "rate_limited", "auth_required", "permission_blocked"} else p_row["state"],

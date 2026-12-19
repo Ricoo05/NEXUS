@@ -12,6 +12,7 @@ import threading
 from typing import Any
 
 from .router import compute_backoff_seconds, next_cooldown_iso, resolve_provider_order, select_provider
+from .projects import build_context_packet
 from .store import DYNAMIC_ROLES, ROLE_PREFERENCES, Store, utc_now
 
 UNAVAILABLE_STATES = frozenset({"quota_exhausted", "auth_required", "permission_blocked", "offline"})
@@ -299,6 +300,9 @@ class FailoverController:
             "routing_reason": task.get("routing_reason", ""),
             "relevant_memory": [{"title": m["title"], "category": m["category"]} for m in mem_items],
             "note": "Observable engineering artifacts only; no hidden model reasoning or credentials.",
+            "shared_project_context": build_context_packet(
+                self.store, task["project_id"], portfolio_limit=15, ledger_limit=4, handoff_limit=3
+            ),
         }
         checkpoint = self.store.add_checkpoint(
             task["id"],

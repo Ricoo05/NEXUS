@@ -59,6 +59,26 @@ Verifies a non-admin Windows AppContainer (`S-1-15-3-1` `internetClient` only, n
 - Grandchild `cmd.exe` write **DENIED**
 - Outbound HTTPS to `api.openai.com:443` and `daily-cloudcode-pa.googleapis.com:443` **CONNECTED**
 
+## Shared Project Registry (Claude + Antigravity + Codex see the same projects)
+
+NEXUS indexes every project under its workspace roots into a normalized **Project Manifest** (id, name, root, origin
+`codex|antigravity|claude|local`, branch, remote with credentials stripped, dirty flag, detected stack, summary,
+grouped Git worktrees, last activity). Discovery is bounded and read-only: it skips `node_modules`, `.venv`, `dist`,
+`build`, `.git`, `__pycache__`, `.nexus/logs`, never follows symlinked directories, and folds linked worktrees into their
+parent project.
+
+- Roots: `NEXUS_WORKSPACE_ROOTS` (`;` on Windows, `:` elsewhere; optional `origin=path`) or, by default, `~\Documents\Codex`
+  (Windows) plus the NEXUS repo root. Add/remove more with `POST /api/projects/roots` or the UI.
+- API: `GET /api/projects`, `POST /api/projects/rescan`, `POST /api/projects/roots`,
+  `GET /api/projects/{id}/context`, `POST /api/projects/{id}/sync-context`, `POST /api/projects/{id}/ledger`.
+- CLI: `python -m nexus.projects roots | scan | list | sync <id> [--dry-run]`.
+- Every dispatched task (and every failover handoff) carries a compact **Shared Project Context Packet**: the project
+  manifest, the shared ledger (decisions, completed work, active errors, file-scope boundaries), recent cross-AI handoffs
+  and an index of all other projects. It is rendered as data, not instructions.
+- **Opt-in sync** (`sync-context`) creates or appends `AGENTS.md` (single source of truth for Codex and Antigravity, kept
+  under 24 KB), makes `CLAUDE.md` import it with `@AGENTS.md`, and writes `.nexus/project-memory.json`. It never overwrites
+  existing text, never touches symlinks, and never writes secrets. Nothing is synced unless you ask.
+
 ## Architecture
 
 - `nexus/isolation.py` — Hardened non-admin Windows AppContainer runner & self-test (`build_worker_env` strips paid API keys by default; `System32` PowerShell fallback for CI runners)

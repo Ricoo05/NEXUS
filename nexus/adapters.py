@@ -288,6 +288,7 @@ class SimulatedAdapter:
         self.mode = mode
         self.summary = summary
         self.calls: list[str] = []
+        self.prompts: list[str] = []
 
     def health(self) -> dict[str, Any]:
         state = {
@@ -312,6 +313,7 @@ class SimulatedAdapter:
 
     def execute_simulated(self, task_id: str, prompt: str) -> AdapterResult:
         self.calls.append(task_id)
+        self.prompts.append(prompt)
         if self.mode == "success":
             return AdapterResult(
                 provider=self.provider_id,

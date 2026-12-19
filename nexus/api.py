@@ -3,17 +3,20 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from .coordinator import Coordinator
 from .isolation import verify_appcontainer_boundary
 from .planning import normalized_path
+from .projects import ALL_PROJECTS_IDS, LEDGER_CATEGORIES, infer_origin, path_key, validate_root_path
 from .router import ROUTING_MODES, parse_provider_order
 from .store import VALID_PROVIDERS, utc_now
 from .worktrees import inspect_repository
@@ -23,6 +26,10 @@ _LOCAL_ORIGINS = [
     "http://localhost:5173",
     "http://127.0.0.1:8765",
     "http://localhost:8765",
+    # Tauri v2 webview origins (Windows uses http://tauri.localhost; macOS/Linux use tauri://localhost).
+    "http://tauri.localhost",
+    "https://tauri.localhost",
+    "tauri://localhost",
 ]
 
 
@@ -128,11 +135,34 @@ class OutageReportRequest(BaseModel):
     quota_remaining_pct: float | None = Field(default=None, ge=0, le=100)
 
 
+class RootChange(BaseModel):
+    action: Literal["add", "remove"]
+    path: str = Field(min_length=1, max_length=1024)
+    origin: Literal["codex", "antigravity", "claude", "local"] | None = None
+
+
+class RescanRequest(BaseModel):
+    root: str | None = Field(default=None, max_length=1024)
+
+
+class SyncContextRequest(BaseModel):
+    dry_run: bool = False
+    include_memory_file: bool = True
+
+
+class LedgerEntry(BaseModel):
+    category: Literal["decision", "completed", "error", "scope", "note"]
+    title: str = Field(min_length=1, max_length=200)
+    content: str = Field(min_length=1, max_length=4000)
+    source: str = Field(default="operator", max_length=32)
+
+
 def create_app(
     database: Path,
     *,
     local_tools: Path | None = None,
     provider_order: str | tuple[str, ...] | None = None,
+    frontend_dist: Path | None = None,
 ) -> FastAPI:
     coordinator = Coordinator(database, local_tools=local_tools, provider_order=provider_order)
     failover = coordinator.failover
@@ -141,9 +171,105 @@ def create_app(
         CORSMiddleware,
         allow_origins=_LOCAL_ORIGINS,
         allow_credentials=False,
-        allow_methods=["GET", "POST", "PUT"],
+        allow_methods=["GET", "POST", "PUT", "OPTIONS"],
         allow_headers=["Content-Type", "Last-Event-ID"],
     )
+
+    @app.get("/health")
+    def health() -> dict[str, Any]:
+        """Liveness probe for launchers: cheap, no provider probing, no secrets."""
+        return {
+            "status": "ok",
+            "service": "nexus",
+            "version": app.version,
+            "dispatch_ready": coordinator.dispatch_ready,
+            "projects_indexed": coordinator.store.count_project_manifests(),
+        }
+
+    # --- Shared cross-AI project registry -------------------------------------------------------------------------
+    def _root_view(r: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "path": r["path"], "origin": r["origin"], "source": r["source"], "enabled": r["enabled"],
+            "exists": Path(r["path"]).is_dir(), "last_scanned_at": r["last_scanned_at"],
+        }
+
+    @app.get("/api/projects")
+    def list_indexed_projects(
+        q: str | None = Query(default=None, max_length=200),
+        origin: Literal["codex", "antigravity", "claude", "local"] | None = Query(default=None),
+        stack: str | None = Query(default=None, max_length=40),
+        limit: int = Query(default=500, ge=1, le=5000),
+    ) -> dict[str, Any]:
+        items = coordinator.store.list_project_manifests(query=q, origin=origin, stack=stack, limit=limit)
+        roots = coordinator.store.list_workspace_roots()
+        return {
+            "schema_version": 1,
+            "projects": items,
+            "total": coordinator.store.count_project_manifests(),
+            "roots": [_root_view(r) for r in roots],
+            "last_scanned_at": max((r["last_scanned_at"] or "" for r in roots), default="") or None,
+        }
+
+    @app.get("/api/projects/roots")
+    def list_roots() -> dict[str, Any]:
+        return {"schema_version": 1, "roots": [_root_view(r) for r in coordinator.store.list_workspace_roots(include_disabled=True)]}
+
+    @app.post("/api/projects/roots")
+    def change_roots(body: RootChange) -> dict[str, Any]:
+        if body.action == "add":
+            try:
+                resolved = validate_root_path(body.path)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            origin = body.origin or infer_origin(resolved)
+            coordinator.store.upsert_workspace_root(path_key(resolved), str(resolved), origin, "user", enabled=True)
+            coordinator.store.audit("operator", "projects.root.add", str(resolved), origin)
+        else:
+            if not coordinator.store.remove_workspace_root(path_key(body.path)):
+                raise HTTPException(status_code=404, detail="workspace root not registered")
+            coordinator.store.audit("operator", "projects.root.remove", body.path, "")
+        return {"schema_version": 1, "roots": [_root_view(r) for r in coordinator.store.list_workspace_roots(include_disabled=True)]}
+
+    @app.post("/api/projects/rescan")
+    def rescan_projects(body: RescanRequest | None = None) -> dict[str, Any]:
+        try:
+            return coordinator.rescan_projects(body.root if body else None)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="workspace root not registered") from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    def _require_known_project(project_id: str) -> None:
+        if project_id in ALL_PROJECTS_IDS:
+            return
+        if coordinator.store.get_project_manifest(project_id) is None and coordinator.store.get_project(project_id) is None:
+            raise HTTPException(status_code=404, detail="project not found")
+
+    @app.get("/api/projects/{project_id}/context")
+    def project_context(project_id: str) -> dict[str, Any]:
+        _require_known_project(project_id)
+        return coordinator.project_context(project_id)
+
+    @app.post("/api/projects/{project_id}/sync-context")
+    def sync_project_context(project_id: str, body: SyncContextRequest | None = None) -> dict[str, Any]:
+        req = body or SyncContextRequest()
+        try:
+            return coordinator.sync_project_context(project_id, dry_run=req.dry_run, include_memory_file=req.include_memory_file)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="project not indexed") from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="project root no longer exists; rescan first") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.post("/api/projects/{project_id}/ledger")
+    def add_ledger_entry(project_id: str, body: LedgerEntry) -> dict[str, Any]:
+        _require_known_project(project_id)
+        if body.source != "operator" and body.source not in VALID_PROVIDERS and body.source != "coordinator":
+            raise HTTPException(status_code=400, detail="source must be operator, coordinator, or a provider id")
+        item = coordinator.record_ledger(project_id, body.category, body.title, body.content, body.source)
+        coordinator.store.add_event("ledger.recorded", f"Ledger {body.category}: {item['title']}", project_id=project_id)
+        return item
 
     @app.get("/api/v1/status")
     def status() -> dict[str, Any]:
@@ -162,6 +288,7 @@ def create_app(
             "pause_all": bool(settings.get("pause_all", False)),
             "emergency_stop": bool(settings.get("emergency_stop", False)),
             "pending_approvals": len(approvals),
+            "projects_indexed": coordinator.store.count_project_manifests(),
             "task_counts": {
                 "total": len(tasks),
                 "done": sum(1 for t in tasks if t["status"] == "done"),
@@ -209,6 +336,7 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {
             "schema_version": 1,
+            "projects_indexed": coordinator.store.count_project_manifests(),
             "dispatch_ready": coordinator.dispatch_ready,
             "dispatch_reason": coordinator.dispatch_reason,
             "tasks": tasks,
@@ -578,4 +706,8 @@ def create_app(
     def list_roles() -> dict[str, Any]:
         return {"schema_version": 1, "roles": coordinator.store.list_roles()}
 
+    dist = frontend_dist or (Path(os.environ["NEXUS_FRONTEND_DIST"]) if os.environ.get("NEXUS_FRONTEND_DIST") else None)
+    if dist is not None and (Path(dist) / "index.html").is_file():
+        # Registered last so every /api route and /health keep priority over the SPA.
+        app.mount("/", StaticFiles(directory=str(dist), html=True), name="frontend")
     return app
