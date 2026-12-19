@@ -497,3 +497,51 @@ class TelemetryOrderingTests(unittest.TestCase):
         self.assertEqual(runs, sorted(runs))                       # persisted strictly in update order
         self.assertEqual(saved[-1], orch.provider_stats()["claude"])  # last write on disk == final in-memory state
         self.assertEqual(len(saved), 40)
+
+
+class TopicCalibrationRegressionTests(unittest.TestCase):
+    """Prompts taken from Antigravity's zero-cost probe of 26 real cases (65% accurate before this fix)."""
+
+    CONTEXT = ["Compare SQLite WAL against Postgres for a single-writer desktop database and explain checkpoints and busy timeouts.",
+               "SQLite in WAL mode allows concurrent readers while one writer appends to the log; checkpoints merge it back."]
+
+    # follow-ups that refer back to earlier turns and share almost no words with them (all were falsely split)
+    BACK_REFERENCES = [
+        "How does that trade-off change when two background workers persist telemetry simultaneously?",
+        "Please turn those three steps into a concrete Vitest assertion snippet please.",
+        "Inside those top-level directories you just listed, which folder holds the main code?",
+        "Did any of the configuration files you summarized specify Node or Python runtime versions?",
+        "Comparing the files you inspected above, which one looks outdated or unused?",
+        "Can you explain the architecture of that Atlas folder in simpler terms without much jargon?",
+    ]
+    # clear new topics, three of which start with "Why" (all were missed because "why" counted as a follow-up cue)
+    NEW_TOPICS = [
+        "Why does my SVG bell curve gradient clip cleanly in Chrome but turn muddy in Safari?",
+        "Why does this Rust Axum route fail the borrow checker? async fn health(State(app): State<App>) -> String",
+        "Why is my Python pytest fixture raising ScopeMismatch when mixing module and function scope?",
+        "Fix the responsive padding inside the mobile sidebar overlay.",
+        "Write a Dockerfile and docker-compose.yml for a three-node Redis Sentinel cluster with passwords.",
+        "Audit nexus/isolation.py for Windows AppContainer named pipe leaks and lingering handles.",
+        "Design a Stripe billing webhook handler with idempotency keys, signature verification and retries.",
+        "Explain why Vite bundles Three.js chunks even after removing the 3D scene component entirely.",
+        "Implement Playwright end-to-end tests for OAuth PKCE login and token refresh flows.",
+        "Compare CSS mask-composite xor vs exclude behavior across Chromium, WebKit, and Firefox.",
+        "Generate a Kubernetes HorizontalPodAutoscaler manifest targeting 65% CPU utilization for the api.",
+        "Check WCAG 2.1 AA contrast ratios for zinc-500 text placed on #10121b cards.",
+        "Build a binary search tree iterator in C++20 using coroutines without heap allocation.",
+    ]
+
+    def test_back_references_stay_in_the_thread(self) -> None:
+        from nexus.adaptive import detect_topic_shift
+        for prompt in self.BACK_REFERENCES:
+            self.assertFalse(detect_topic_shift(self.CONTEXT, prompt).shift, prompt)
+
+    def test_new_topics_are_split_even_when_they_start_with_why(self) -> None:
+        from nexus.adaptive import detect_topic_shift
+        for prompt in self.NEW_TOPICS:
+            self.assertTrue(detect_topic_shift(self.CONTEXT, prompt).shift, prompt)
+
+    def test_threshold_sits_inside_the_measured_gap(self) -> None:
+        from nexus.adaptive import TOPIC_SHIFT_BELOW
+        self.assertGreater(TOPIC_SHIFT_BELOW, 0.028)   # highest score of a genuine new topic in the probe
+        self.assertLessEqual(TOPIC_SHIFT_BELOW, 0.06)  # lowest score of a genuine follow-up without a back-reference
