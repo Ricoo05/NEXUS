@@ -120,7 +120,15 @@ export function TaskGraphView({ tasks, selectedId, onSelect }: Props) {
       >
         <Background color="#1e2430" gap={20} size={1} />
         <Controls />
-        <MiniMap nodeStrokeColor="#334155" nodeColor="#171b22" maskColor="rgba(11,13,16,0.75)" />
+        <MiniMap
+          nodeStrokeColor="#475569"
+          nodeColor={(n) => {
+            const t = tasks.find((item) => item.id === n.id);
+            if (!t) return '#334155';
+            return t.provider === 'codex' ? '#10a37f' : '#4285f4';
+          }}
+          maskColor="rgba(11,13,16,0.75)"
+        />
       </ReactFlow>
     </div>
   );

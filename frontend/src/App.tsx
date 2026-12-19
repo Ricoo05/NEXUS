@@ -261,9 +261,9 @@ export function App() {
   };
 
   return (
-    <div className="flex min-h-screen bg-surface-0 text-zinc-100">
+    <div className="flex h-screen overflow-hidden bg-surface-0 text-zinc-100">
       {/* Left Navigation Rail */}
-      <aside className="flex w-56 shrink-0 flex-col border-r border-surface-border bg-surface-1">
+      <aside className="flex h-full w-56 shrink-0 flex-col border-r border-surface-border bg-surface-1">
         <div className="border-b border-surface-border px-4 py-3">
           <div className="flex items-center justify-between">
             <span className="font-mono text-sm font-bold tracking-[0.2em] text-zinc-100">NEXUS</span>
@@ -273,7 +273,7 @@ export function App() {
           </div>
           <div className="mt-1 font-mono text-[10px] text-zinc-500">CROSS-PROVIDER ORCHESTRATOR</div>
         </div>
-        <nav className="flex-1 space-y-0.5 p-2" aria-label="NEXUS navigation">
+        <nav className="flex-1 space-y-0.5 overflow-y-auto p-2" aria-label="NEXUS navigation">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const active = tab === item.id;

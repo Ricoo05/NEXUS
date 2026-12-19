@@ -14,7 +14,9 @@ Or run the two services manually:
 
 ```powershell
 # 1. Loopback coordinator API (http://127.0.0.1:8765)
-C:\Users\arhit\Documents\Codex\2026-10-22\i\outputs\NEXUS-worktrees\codex-backend\.venv\Scripts\python.exe -m nexus
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements-lock.txt
+.\.venv\Scripts\python.exe -m nexus
 
 # 2. Command Center UI (http://127.0.0.1:5173, proxied to /api -> 127.0.0.1:8765)
 cd frontend

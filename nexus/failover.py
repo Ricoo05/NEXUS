@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import subprocess
+import threading
 from typing import Any
 
 from .router import compute_backoff_seconds, next_cooldown_iso, select_provider
@@ -69,6 +70,7 @@ class FailoverController:
 
     def __init__(self, store: Store):
         self.store = store
+        self._lock = threading.RLock()
 
     def is_provider_eligible(self, provider: dict[str, Any], now_iso: str | None = None) -> bool:
         ts = now_iso or utc_now()
@@ -106,6 +108,30 @@ class FailoverController:
         reconcile_tasks: bool = True,
     ) -> dict[str, Any]:
         """Update registry state for a provider outage, reconcile dynamic roles, and optionally transfer tasks."""
+        with self._lock:
+            return self._record_outage_locked(
+                provider_id,
+                state=state,
+                reason=reason,
+                confidence=confidence,
+                source=source,
+                reset_at=reset_at,
+                quota_remaining_pct=quota_remaining_pct,
+                reconcile_tasks=reconcile_tasks,
+            )
+
+    def _record_outage_locked(
+        self,
+        provider_id: str,
+        *,
+        state: str,
+        reason: str,
+        confidence: str = "cli_observed",
+        source: str = "execution_event",
+        reset_at: str | None = None,
+        quota_remaining_pct: float | None = None,
+        reconcile_tasks: bool = True,
+    ) -> dict[str, Any]:
         now = utc_now()
         settings = self.store.get_settings()
         current = self.store.get_provider(provider_id)
@@ -274,6 +300,30 @@ class FailoverController:
         known_errors: str = "",
     ) -> dict[str, Any]:
         """Transactionally transfer a single task with checkpoint + handoff package."""
+        with self._lock:
+            return self._transfer_task_locked(
+                task_id,
+                target_provider,
+                reason=reason,
+                force_manual=force_manual,
+                completed_work=completed_work,
+                remaining_work=remaining_work,
+                test_results=test_results,
+                known_errors=known_errors,
+            )
+
+    def _transfer_task_locked(
+        self,
+        task_id: str,
+        target_provider: str,
+        *,
+        reason: str,
+        force_manual: bool = False,
+        completed_work: str = "",
+        remaining_work: str = "",
+        test_results: str = "not_run",
+        known_errors: str = "",
+    ) -> dict[str, Any]:
         task = self.store.get_task(task_id)
         if not task:
             raise KeyError(task_id)
@@ -379,6 +429,10 @@ class FailoverController:
 
     def attempt_recovery(self, provider_id: str, *, healthy: bool, force: bool = False) -> dict[str, Any]:
         """Recover a previously unavailable provider safely with cooldown hysteresis."""
+        with self._lock:
+            return self._attempt_recovery_locked(provider_id, healthy=healthy, force=force)
+
+    def _attempt_recovery_locked(self, provider_id: str, *, healthy: bool, force: bool = False) -> dict[str, Any]:
         now = utc_now()
         p = self.store.get_provider(provider_id)
         if not force and p.get("cooldown_until") and p["cooldown_until"] > now:

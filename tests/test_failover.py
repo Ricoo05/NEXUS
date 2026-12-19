@@ -169,6 +169,37 @@ class FailoverTests(unittest.TestCase):
                 server.should_exit = True
                 th.join(timeout=5)
 
+    def test_concurrent_outage_and_manual_transfer_do_not_corrupt_state(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            s, fc = self._make_store(tmp)
+            s.add_task("t-race", "codex", "Race task", [], allowed_paths=["src"])
+            errors: list[Exception] = []
+
+            def do_outage():
+                try:
+                    fc.record_outage("codex", state="quota_exhausted", reason="concurrent outage")
+                except Exception as exc:
+                    errors.append(exc)
+
+            def do_transfer():
+                try:
+                    fc.transfer_task("t-race", "antigravity", reason="concurrent manual", force_manual=True)
+                except ValueError:
+                    # Expected if outage thread transferred it first!
+                    pass
+                except Exception as exc:
+                    errors.append(exc)
+
+            t1 = threading.Thread(target=do_outage)
+            t2 = threading.Thread(target=do_transfer)
+            t1.start()
+            t2.start()
+            t1.join(timeout=5)
+            t2.join(timeout=5)
+            self.assertEqual(errors, [])
+            self.assertEqual(s.get_task("t-race")["provider"], "antigravity")
+            self.assertEqual(len(s.list_handoffs("t-race")), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

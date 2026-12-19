@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App';
 
@@ -47,5 +47,16 @@ describe('NEXUS Command Center', () => {
     expect(await screen.findByText(/FAIL-CLOSED: isolation_unavailable/i)).toBeTruthy();
     expect(screen.getByText('NEXUS')).toBeTruthy();
     expect(screen.getByText('OFF')).toBeTruthy();
+  });
+
+  it('navigates to Provider Ops showing UNKNOWN quotas and Failover & Roles', async () => {
+    render(<App />);
+    await screen.findByText(/FAIL-CLOSED: isolation_unavailable/i);
+    fireEvent.click(screen.getByRole('button', { name: /Provider Ops/i }));
+    expect(await screen.findByText('RUN CLI DISCOVERY')).toBeTruthy();
+    expect(screen.getAllByText('UNKNOWN').length).toBeGreaterThanOrEqual(2);
+    fireEvent.click(screen.getByRole('button', { name: /Failover & Roles/i }));
+    expect(await screen.findByText(/Dynamic Role Assignments/i)).toBeTruthy();
+    expect(screen.getByText(/ENABLED/i)).toBeTruthy();
   });
 });
