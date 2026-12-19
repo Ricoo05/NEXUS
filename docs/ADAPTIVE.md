@@ -27,6 +27,10 @@ The decision is recorded in `message.routing`:
 - **Synthesis** runs at medium effort on the most reliable/fast provider; if it fails the answer closest to the group is returned
   (`synthesis.degraded = "synthesis_failed"`).
 - `synthesis.consensus` = `{score, level, central, outliers, centrality}` so the UI can show how much the models agreed.
+- **Hedged failover** (auto runs that resolve to `failover`): if the primary has >= 3 real successful runs and is still running after
+  `max(8 s, 2.5 x its average)`, the next provider starts in parallel. First good answer wins; the loser is cancelled and reported as
+  `skipped / hedge_lost`; `synthesis.hedged = true`. It never triggers without real timing history, so no quota is spent on guesses.
+  New SSE event: `hedge_started {from, to, after_ms}` (consumers that do not know it can ignore it).
 - Project context is cached for 30 s per project.
 
 Telemetry (runs, ok, rolling duration) is process-local and comes only from real outcomes; simulated runs never update it.

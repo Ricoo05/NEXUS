@@ -232,3 +232,65 @@ class SplitFitTests(unittest.TestCase):
         from nexus.council import split_tasks
         parts = split_tasks("- one\n- two", ALL)
         self.assertEqual([p["provider"] for p in parts], ["claude", "antigravity"])
+
+
+class HedgeTests(unittest.TestCase):
+    PROMPT = "What is a mutex? One sentence."  # resolves to failover in auto mode
+
+    def _orch(self, script, *, seed=True):
+        orch = make(ScriptedRunner(script))
+        orch.HEDGE_MIN_S = 0.2
+        orch.HEDGE_MIN_SAMPLES = 3
+        if seed:  # real timing history for the primary: typically fast (50 ms), so 2.5x = 125 ms -> floor 0.2 s
+            orch._stats["claude"] = {"runs": 5.0, "ok": 5.0, "avg_ms": 50.0}
+        return orch
+
+    def test_slow_primary_is_hedged_and_loser_is_stopped(self) -> None:
+        orch = self._orch({"claude": ("slow", 30.0), "antigravity": ("fast answer", 0.05), "codex": ("x", 0.0)})
+        t0 = time.monotonic()
+        msg = post(orch, {"prompt": self.PROMPT, "mode": "auto"})
+        self.assertLess(time.monotonic() - t0, 10)
+        self.assertEqual(msg["mode"], "failover")
+        self.assertEqual(msg["synthesis"]["provider"], "antigravity")
+        self.assertTrue(msg["synthesis"]["hedged"])
+        self.assertEqual(msg["agents"]["claude"]["status"], "skipped")
+        self.assertEqual(msg["agents"]["claude"]["error_code"], "hedge_lost")
+        events = [e["event"] for e in orch.store.list_events(msg["id"])]
+        self.assertIn("hedge_started", events)
+
+    def test_no_hedge_without_timing_history(self) -> None:
+        runner = ScriptedRunner({"claude": ("primary ok", 0.4), "antigravity": ("backup", 0.0), "codex": ("x", 0.0)})
+        orch = make(runner)
+        orch.HEDGE_MIN_S = 0.1
+        msg = post(orch, {"prompt": self.PROMPT, "mode": "auto"})
+        self.assertEqual(msg["synthesis"]["provider"], "claude")
+        self.assertEqual([c.provider for c in runner.calls], ["claude"])
+
+    def test_fast_primary_never_starts_backup(self) -> None:
+        orch = self._orch({"claude": ("quick", 0.0), "antigravity": ("backup", 0.0), "codex": ("x", 0.0)})
+        orch.HEDGE_MIN_S = 5.0
+        msg = post(orch, {"prompt": self.PROMPT, "mode": "auto"})
+        self.assertEqual(msg["synthesis"]["provider"], "claude")
+        self.assertFalse(msg["synthesis"]["hedged"])
+        self.assertNotIn("antigravity", msg["agents"])
+
+    def test_explicit_failover_is_never_hedged(self) -> None:
+        orch = self._orch({"claude": ("slowish", 0.5), "antigravity": ("backup", 0.0), "codex": ("x", 0.0)})
+        msg = post(orch, {"prompt": self.PROMPT, "mode": "failover"})
+        self.assertEqual(msg["synthesis"]["provider"], "claude")
+        self.assertNotIn("hedged", msg["synthesis"])
+
+    def test_both_fail_then_third_takes_over(self) -> None:
+        class Mixed(ScriptedRunner):
+            def run(self, request, emit):
+                if request.provider in {"claude", "antigravity"} and request.role != "synthesizer":
+                    time.sleep(0.3 if request.provider == "claude" else 0.0)
+                    return AgentOutcome(status="quota", error_code="quota_exhausted", text="partial from " + request.provider)
+                return super().run(request, emit)
+        orch = make(Mixed({"codex": ("codex finishes it", 0.0)}))
+        orch.HEDGE_MIN_S = 0.1
+        orch._stats["claude"] = {"runs": 5.0, "ok": 5.0, "avg_ms": 10.0}
+        msg = post(orch, {"prompt": self.PROMPT, "mode": "auto"})
+        self.assertEqual(msg["status"], "done")
+        self.assertEqual(msg["synthesis"]["provider"], "codex")
+        self.assertTrue(msg["failover"])
