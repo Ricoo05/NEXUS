@@ -85,3 +85,8 @@ ask *before* sending (and open a fresh thread itself). `enabled` reports the set
   `cleanup: {status: "incomplete", pending_workers: n}`, a `cleanup_incomplete` event is emitted, and live runs in that project are
   refused with `409 cleanup_pending` until the worker exits (the quarantine lifts itself). Simulated runs are never blocked.
   Killing the leftover process tree itself is the isolation layer's job (`nexus/isolation.py`).
+- A worker whose teardown FAILS (the runner raises `PermissionError` / `TimeoutError` / another `OSError`, returns `cleanup_failed`-style
+  codes, or any worker that was already cut raises) is never muted as an ordinary cut. The message gets
+  `cleanup: {status: "failed", failures: [...]}`, a `cleanup_failed` event is emitted, and the project refuses live runs with
+  `409 cleanup_failed` until an operator verifies access is revoked and calls `POST /api/v1/quarantine/clear {"project_id": ...}`
+  (audited). `GET /api/v1/quarantine` lists failed and still-pending projects. Simulated runs never trigger or hit the quarantine.
