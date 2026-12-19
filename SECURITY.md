@@ -34,4 +34,24 @@ NEXUS is built **fail-closed by default**: production dispatch refuses to run un
 - **In-container provider authentication**: Host `~/.codex` and `~/.gemini` credentials are intentionally unreachable from inside AppContainer. Run `codex login --device-auth` / `agy.exe login --no-browser` inside an isolated worker profile before considering `dispatch_ready=True`.
 - **Desktop apps / privileged MCP bridges**: Do not attach unrestricted host MCP servers (such as `agent-bridge`) to isolated worker processes.
 - **No blanket bypass flags**: Do not use `--dangerously-skip-permissions` or `--dangerously-bypass-approvals-and-sandbox` in production workers.
-- **Single-tenant loopback API**: Add bearer authentication before ever exposing the coordinator beyond `127.0.0.1`.
+- **Single-tenant loopback API**: Authentication is now required on the loopback API (see "Local API authentication"). The coordinator must still never be exposed beyond `127.0.0.1`.
+- **Token file permissions on Windows**: `<db dir>/api_token` (default `~/.nexus/runtime/api_token`) is mode 0600 on POSIX. On Windows it relies on the user-profile ACL; no extra ACL hardening is applied or claimed.
+- **`/health` is public** and reports `dispatch_ready`, `projects_indexed` and the version.
+- **Cookie CSRF posture**: cookie-authenticated unsafe requests need `Sec-Fetch-Site` of `same-origin` or `none`. A request with no such header is allowed and rests on `SameSite=Strict`.
+
+## Local API authentication (`nexus/apiauth.py`)
+
+- A 256-bit per-install token is created on first start and stored in `<db dir>/api_token`. `python -m nexus --rotate-api-token` replaces it, which also ends every browser session.
+- Programmatic clients send `Authorization: Bearer <token>`. Browsers use a stateless HMAC session cookie `nexus_session` (HttpOnly, SameSite=Strict, 7 days).
+- The launcher gets a browser session without the token ever appearing in a URL: `POST /api/auth/nonce` (Bearer) returns a single-use nonce valid for 30 s, and `GET /auth/exchange?nonce=` sets the cookie and redirects to `/`. `POST /api/auth/login {token}` is the manual fallback and delays 0.25 s on a bad token.
+- Public routes: `OPTIONS`, `GET/HEAD /health`, `GET /api/auth/status`, `POST /api/auth/login`, `GET /auth/exchange`, and static files that exist inside `frontend_dist`. Everything else, including `/docs`, `/openapi.json`, `/exams` and unknown paths, returns 401. Websockets are refused.
+- A wrong Bearer token never falls back to the cookie.
+- `NEXUS_API_TOKEN` and `NEXUS_API_TOKEN_FILE` are always stripped from worker environments.
+
+## Failure classification
+
+Provider failures are classified from diagnostics only: stderr, plain CLI lines and structured error events. Assistant text, deltas and successful results are never inspected, so model prose that mentions "429" or "quota" cannot trigger a failover. Providers forward only a fixed content-free marker (for example `quota exceeded`, `rate limit`, `not logged in`) when a run fails, never raw stderr.
+
+## Prompt data fences
+
+Stored thread history and project context are placed inside `<thread_history>` and `<project_context>` fences. Any literal fence tags inside that untrusted text are rewritten so it cannot close the fence early.
