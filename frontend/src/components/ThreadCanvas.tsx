@@ -125,8 +125,8 @@ function CompareAccordion({ contributions, catalog }: { contributions: ProviderC
                       {modelLabel(catalog, c.model)} · {c.effort}
                     </span>
                   </div>
-                  {c.error ? (
-                    <div className="text-xs text-red-300">{c.error}</div>
+                  {c.error || c.errorCode ? (
+                    <div className="text-xs text-red-300">{c.error || c.errorCode}</div>
                   ) : (
                     <div className="text-[12.5px] leading-relaxed text-zinc-300">
                       <MarkdownView content={c.content || '_No response body._'} />
@@ -154,7 +154,7 @@ function CompareAccordion({ contributions, catalog }: { contributions: ProviderC
                       {typeof c.latencyMs === 'number' ? ` · ${c.latencyMs}ms` : ''}
                     </span>
                   </div>
-                  <MarkdownView content={c.error ? `**Error:** ${c.error}` : c.content || '_No response body._'} />
+                  <MarkdownView content={c.error || c.errorCode ? `**Error:** ${c.error || c.errorCode}` : c.content || '_No response body._'} />
                 </div>
               );
             })()
@@ -167,6 +167,15 @@ function CompareAccordion({ contributions, catalog }: { contributions: ProviderC
 
 export function ThreadCanvas({ messages, catalog, activeProjectName, onUseStarter, onOpenDiffInDrawer, onRetrySimulated }: Props) {
   const bottomRef = useRef<HTMLDivElement>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  const hasStreaming = messages.some((m) => m.streaming);
+
+  useEffect(() => {
+    if (!hasStreaming) return;
+    setNowMs(Date.now());
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [hasStreaming]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
@@ -222,24 +231,46 @@ export function ThreadCanvas({ messages, catalog, activeProjectName, onUseStarte
           }
 
           const thinking = (msg.contributions ?? []).filter((c) => c.status === 'thinking');
+          const errored = (msg.contributions ?? []).filter((c) => c.status === 'error');
+          const elapsedSec = msg.streaming && msg.startedAtMs ? Math.max(0, Math.floor((nowMs - msg.startedAtMs) / 1000)) : null;
           return (
             <div key={msg.id} className="min-w-0">
-              {/* Quiet Live Progress Pills */}
-              {thinking.length > 0 && (
-                <div className="mb-3 flex flex-wrap items-center gap-2">
-                  {thinking.map((c) => (
-                    <span
-                      key={c.provider}
-                      className="inline-flex items-center gap-1.5 rounded-full border border-[#262932] bg-[#15181E] px-2.5 py-1 text-[11.5px] text-zinc-300"
-                    >
-                      <Loader2 className="h-3 w-3 animate-spin text-zinc-400" />
-                      <span className={`h-1.5 w-1.5 rounded-full ${PROVIDER_DOT[c.provider]}`} />
-                      <span>{providerDisplay(c.provider)}</span>
-                      <span className="font-mono text-[10.5px] text-zinc-500">
-                        {modelLabel(catalog, c.model)} · {c.effort}
+              {/* Quiet Live Progress & Error Pills */}
+              {(thinking.length > 0 || (msg.streaming && errored.length > 0)) && (
+                <div className="mb-3 space-y-1.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    {thinking.map((c) => (
+                      <span
+                        key={c.provider}
+                        className="inline-flex items-center gap-1.5 rounded-full border border-[#262932] bg-[#15181E] px-2.5 py-1 text-[11.5px] text-zinc-300"
+                      >
+                        <Loader2 className="h-3 w-3 animate-spin text-zinc-400" />
+                        <span className={`h-1.5 w-1.5 rounded-full ${PROVIDER_DOT[c.provider]}`} />
+                        <span>{providerDisplay(c.provider)}</span>
+                        <span className="font-mono text-[10.5px] text-zinc-500">
+                          {modelLabel(catalog, c.model)} · {c.effort}
+                        </span>
                       </span>
-                    </span>
-                  ))}
+                    ))}
+                    {msg.streaming && errored.map((c) => (
+                      <span
+                        key={c.provider}
+                        className="inline-flex items-center gap-1.5 rounded-full border border-red-500/30 bg-red-500/10 px-2.5 py-1 text-[11.5px] text-red-200"
+                      >
+                        <span>{providerDisplay(c.provider)}</span>
+                        <span className="font-mono text-[10px] text-red-300/90">{c.errorCode || c.error || 'failed'}</span>
+                      </span>
+                    ))}
+                  </div>
+                  {thinking.some((c) => c.content.trim()) && (
+                    <div className="space-y-1 pl-1">
+                      {thinking.filter((c) => c.content.trim()).map((c) => (
+                        <div key={`${c.provider}-preview`} className="truncate font-mono text-[11px] text-zinc-500">
+                          <span className="text-zinc-400">{providerDisplay(c.provider)}:</span> {c.content.trim().slice(-140)}
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -266,7 +297,13 @@ export function ThreadCanvas({ messages, catalog, activeProjectName, onUseStarte
                 <MarkdownView content={msg.content} />
               ) : msg.streaming ? (
                 <div className="flex items-center gap-2 text-xs text-zinc-500">
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" /> Synthesizing response…
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  <span>
+                    {msg.synthesisStarted || thinking.length === 0
+                      ? 'Synthesizing response…'
+                      : `Running ${thinking.map((c) => providerDisplay(c.provider)).join(', ')}…`}
+                  </span>
+                  {elapsedSec !== null && <span className="font-mono text-[11px] text-zinc-600">{elapsedSec}s</span>}
                 </div>
               ) : null}
 

@@ -1,6 +1,7 @@
 """NEXUS coordinator service: DAG scheduling, failover, leases, reviews, and safety gates."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import secrets
@@ -65,6 +66,7 @@ class Coordinator:
         self.catalog = model_catalog.load_catalog()
         self.flag_support: dict[str, dict[str, bool]] = {}
         self.isolation_preflight: dict[str, Any] | None = None
+        self.startup_complete: bool = False
         self._launcher: Launcher | None = None
         self._orchestrator: Orchestrator | None = None
 
@@ -81,16 +83,33 @@ class Coordinator:
         "config_directory", "login_expires_at", "auth_method",
     )
 
+    @staticmethod
+    def _effective_state(existing: dict[str, Any], candidate: str, now_iso: str) -> str:
+        """Preserve operator pause and active quota/rate-limit cooldowns during discovery refreshes."""
+        if candidate == "auth_required":
+            return candidate
+        cur = existing.get("state", "unknown")
+        if existing.get("paused"):
+            return cur if cur != "unknown" else candidate
+        cd = existing.get("cooldown_until")
+        if cur == "quota_exhausted" and (not cd or cd > now_iso):
+            return "quota_exhausted"
+        if cur == "rate_limited" and cd and cd > now_iso:
+            return "rate_limited"
+        return candidate
+
     def run_auth_checks(self) -> dict[str, dict[str, Any]]:
         """Zero-token `auth_setup --check` for every provider inside its isolated AppContainer profile.
 
-        Only whitelisted, non-secret report fields are kept; failures are recorded as `unknown`.
+        Runs providers in parallel; only whitelisted, non-secret report fields are kept; failures are
+        recorded as `unknown`. Updates `providers` SQLite state while preserving pause/quota cooldowns.
         """
         from .auth_setup import probe_isolated_auth  # local import: pulls in the Windows isolation layer
         from .redaction import redact_text
 
-        reports: dict[str, dict[str, Any]] = {}
-        for pid in self.provider_order:
+        pids = list(self.provider_order)
+
+        def _check_one(pid: str) -> tuple[str, dict[str, Any], dict[str, Any]]:
             try:
                 raw = probe_isolated_auth(pid, local_tools=self.local_tools)
             except Exception as exc:  # AppContainer is Windows-only; never crash the API on a failed probe
@@ -101,7 +120,40 @@ class Coordinator:
             if err:
                 report["error"] = redact_text(str(err))[:300]
             report["checked_at"] = utc_now()
+            return pid, raw, report
+
+        reports: dict[str, dict[str, Any]] = {}
+        with ThreadPoolExecutor(max_workers=max(1, len(pids)), thread_name_prefix="nexus-auth") as pool:
+            results = list(pool.map(_check_one, pids))
+        now = utc_now()
+        for pid, raw, report in results:
             reports[pid] = report
+            existing = self.store.get_provider(pid)
+            auth = str(report.get("authentication") or "unknown")
+            if auth == "signed_in":
+                installed = True
+                candidate = "available"
+            elif auth in {"signed_out", "unsupported_auth_method"}:
+                installed = True
+                candidate = "auth_required"
+            elif raw.get("installed") is False:
+                installed = False
+                candidate = "offline"
+            else:
+                installed = bool(existing.get("installed")) or ("exit_code" in raw)
+                candidate = str(existing.get("state") or "unknown")
+            state = self._effective_state(existing, candidate, now)
+            update: dict[str, Any] = {
+                "installed": installed,
+                "authentication": auth,
+                "state": state,
+                "last_checked_at": now,
+                "confidence": "cli_observed",
+                "source": "isolated_appcontainer_check",
+            }
+            if report.get("error"):
+                update["last_error"] = report["error"]
+            self.store.update_provider(pid, **update)
         self.auth_reports = reports
         return reports
 
@@ -180,10 +232,10 @@ class Coordinator:
                     allow_paid_api_env=False,
                     allow_internet=True,
                     timeout_seconds=float(max(spec.timeout_seconds, 1)),
+                    on_line=on_line,
+                    cancel_event=spec.cancel_event,
                 )
-            for line in res.stdout.splitlines():
-                on_line(line)
-            if res.exit_code != 0 and res.stderr:
+            if res.exit_code != 0 and res.exit_code != 130 and res.stderr:
                 for line in res.stderr.splitlines():
                     on_line(line)
             return 124 if res.timed_out else res.exit_code
@@ -286,6 +338,8 @@ class Coordinator:
                 state = "auth_required"
             elif auth == "signed_in":
                 state = "available"
+            existing = self.store.get_provider(pid)
+            state = self._effective_state(existing, state, now)
             out.append(
                 self.store.update_provider(
                     pid,

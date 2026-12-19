@@ -21,6 +21,7 @@ import type {
   ProviderId,
 } from './types';
 import {
+  cancelThreadMessage,
   createThread,
   deleteThread,
   fetchModelCatalog,
@@ -60,6 +61,7 @@ export function App() {
   const [composerConfig, setComposerConfig] = useState<ComposerConfig>(DEFAULT_COMPOSER_CONFIG);
   const [sending, setSending] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
+  const activeRunRef = useRef<{ threadId: string; messageId?: string } | null>(null);
 
   const [gitStatus, setGitStatus] = useState<GitStatus | null>(null);
   const [selectedDiff, setSelectedDiff] = useState<FileDiffCard | null>(null);
@@ -138,6 +140,45 @@ export function App() {
     });
   }, [refreshCore]);
 
+  // Poll cheap /health until background AppContainer startup completes, then refresh status & catalog once.
+  useEffect(() => {
+    let cancelled = false;
+    let attempts = 0;
+    let timer: number | undefined;
+    const tick = async () => {
+      attempts += 1;
+      try {
+        const res = await fetch('/health');
+        if (res.ok) {
+          const h = (await res.json()) as { startup_complete?: boolean };
+          if (h.startup_complete) {
+            if (!cancelled) {
+              await refreshCore();
+              const cat = await fetchModelCatalog();
+              if (!cancelled) {
+                setCatalog(cat.models);
+                setCatalogSource(cat.source);
+                setExecutionModes(cat.executionModes);
+                setPresetsOverride(cat.presets);
+              }
+            }
+            return;
+          }
+        }
+      } catch {
+        // retry while server boots
+      }
+      if (!cancelled && attempts < 20) {
+        timer = window.setTimeout(() => void tick(), 1000);
+      }
+    };
+    timer = window.setTimeout(() => void tick(), 1000);
+    return () => {
+      cancelled = true;
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
+  }, [refreshCore]);
+
   useEffect(() => {
     if (drawerOpen && drawerTab === 'diffs') void refreshGit(activeProjectId);
   }, [drawerOpen, drawerTab, activeProjectId, refreshGit]);
@@ -205,12 +246,23 @@ export function App() {
         messages: [...thread.messages, userMsg],
       };
       upsertThread(withUser);
+      activeRunRef.current = { threadId: withUser.id };
 
       const finalAssistant = await sendThreadPrompt(
         withUser,
         text,
         composerConfig,
         {
+          onReplacePlaceholder: (oldId, newMsg) => {
+            const nextMsgs = withUser.messages.some((m) => m.id === oldId)
+              ? withUser.messages.map((m) => (m.id === oldId ? newMsg : m))
+              : [...withUser.messages, newMsg];
+            withUser.messages = nextMsgs;
+            upsertThread({ ...withUser, messages: [...nextMsgs], updatedAt: new Date().toISOString() });
+          },
+          onMessageIdAssigned: (mid) => {
+            activeRunRef.current = { threadId: withUser.id, messageId: mid };
+          },
           onAssistantUpdate: (partial) => {
             const existingIdx = withUser.messages.findIndex((m) => m.id === partial.id);
             const nextMsgs =
@@ -232,12 +284,17 @@ export function App() {
     } catch (err) {
       notify('error', err instanceof Error ? err.message : String(err));
     } finally {
+      activeRunRef.current = null;
       abortRef.current = null;
       setSending(false);
     }
   };
 
-  const handleStop = () => abortRef.current?.abort();
+  const handleStop = () => {
+    const run = activeRunRef.current;
+    if (run) void cancelThreadMessage(run.threadId, run.messageId);
+    abortRef.current?.abort();
+  };
 
   const handleRescan = async () => {
     setRescanning(true);
@@ -461,6 +518,7 @@ export function App() {
           catalogSource={catalogSource}
           executionModes={executionModes}
           presetsOverride={presetsOverride}
+          providersStatus={failover?.providers ?? status?.providers ?? []}
           projects={projects}
           activeProjectId={activeProjectId}
           onSelectProject={setActiveProjectId}

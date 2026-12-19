@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import threading
 from typing import Any, Literal
 
 from fastapi import Body, FastAPI, Header, HTTPException, Query, Request
@@ -168,8 +170,22 @@ def create_app(
 ) -> FastAPI:
     coordinator = Coordinator(database, local_tools=local_tools, provider_order=provider_order)
     if auto_unlock_live:
-        coordinator.probe_cli_flags()
-        coordinator.enable_live_dispatch_if_verified()
+        def _background_startup() -> None:
+            try:
+                with ThreadPoolExecutor(max_workers=2, thread_name_prefix="nexus-boot") as pool:
+                    f_flags = pool.submit(coordinator.probe_cli_flags)
+                    f_auth = pool.submit(coordinator.run_auth_checks)
+                    f_flags.result()
+                    coordinator.enable_live_dispatch_if_verified()
+                    f_auth.result()
+            except Exception:  # noqa: BLE001 - fail closed without killing server
+                coordinator.isolation_verified_for_auth = False
+            finally:
+                coordinator.startup_complete = True
+
+        threading.Thread(target=_background_startup, name="nexus-startup", daemon=True).start()
+    else:
+        coordinator.startup_complete = True
     failover = coordinator.failover
     app = FastAPI(title="NEXUS", version="0.3.0")
     app.add_middleware(
@@ -188,6 +204,7 @@ def create_app(
             "service": "nexus",
             "version": app.version,
             "dispatch_ready": coordinator.dispatch_ready,
+            "startup_complete": coordinator.startup_complete,
             "projects_indexed": coordinator.store.count_project_manifests(),
         }
 
@@ -521,6 +538,12 @@ def create_app(
             return coordinator.orchestrator.post_message(thread_id, body)
         except ApiError as exc:
             return _api_error(exc)
+
+    @app.post("/api/threads/{thread_id}/cancel")
+    def cancel_thread_message(thread_id: str, body: dict[str, Any] = Body(default_factory=dict)):
+        mid = body.get("message_id")
+        cancelled = coordinator.orchestrator.cancel_message(thread_id, str(mid) if mid else None)
+        return {"cancelled": cancelled}
 
     @app.get("/api/threads/{thread_id}/stream")
     def stream_thread(

@@ -32,36 +32,44 @@ EXECUTION_MODES = tuple(mode.value for mode in ProviderExecutionMode)
 MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}$")
 
 
-def _model(model_id: str, label: str, efforts: list[str], default_effort: str) -> dict[str, Any]:
+def _model(
+    model_id: str,
+    label: str,
+    efforts: list[str],
+    default_effort: str,
+    *,
+    source: str = "user_specified",
+    verified: bool = False,
+) -> dict[str, Any]:
     return {
         "id": model_id,
         "label": label,
         "efforts": list(efforts),
         "default_effort": default_effort,
-        "source": "user_specified",
-        "verified": False,
+        "source": source,
+        "verified": verified,
     }
 
 
-_CLAUDE_EFFORTS = ["low", "medium", "high", "xhigh", "max", "ultracode"]
+_CLAUDE_EFFORTS = ["low", "medium", "high", "xhigh", "max"]
 _STD_EFFORTS = ["low", "medium", "high", "xhigh"]
 
 DEFAULT_CATALOG: dict[str, Any] = {
     "providers": {
         "claude": {
             "execution_mode": "local_cli",
-            "default_model": "opus",
+            "default_model": "sonnet",
             "models": [
-                _model("opus", "Opus 5.5", _CLAUDE_EFFORTS, "high"),
-                _model("sonnet", "Sonnet 5.5", _CLAUDE_EFFORTS, "medium"),
-                _model("fable", "Fable 5.2", _CLAUDE_EFFORTS, "high"),
-                _model("haiku", "Haiku 5.5", _CLAUDE_EFFORTS, "low"),
+                _model("sonnet", "Sonnet 5.5", _CLAUDE_EFFORTS, "high", source="live_verified", verified=True),
+                _model("opus", "Opus 5.5", _CLAUDE_EFFORTS, "high", source="cli_help_alias", verified=False),
+                _model("fable", "Fable 5.2", _CLAUDE_EFFORTS, "high", source="cli_help_alias", verified=False),
+                _model("haiku", "Haiku 5.5", _CLAUDE_EFFORTS, "low", source="user_specified", verified=False),
             ],
             "flags": {"model": "--model", "effort": "--effort"},
         },
         "codex": {
             "execution_mode": "local_cli",
-            "default_model": "gpt-6.3-astra",
+            "default_model": "gpt-6.2-sol",
             "models": [
                 _model("gpt-6.3-astra", "GPT-6.3 Astra", _STD_EFFORTS, "high"),
                 _model("gpt-6.2-astra", "GPT-6.2 Astra", _STD_EFFORTS, "high"),
@@ -72,11 +80,16 @@ DEFAULT_CATALOG: dict[str, Any] = {
         },
         "antigravity": {
             "execution_mode": "local_cli",
-            "default_model": "gemini-4-neon",
+            "default_model": "gemini-helium-medium",
             "models": [
-                _model("gemini-4-neon", "Gemini 4 Neon", _STD_EFFORTS, "high"),
-                _model("gemini-helium", "Gemini Helium", _STD_EFFORTS, "medium"),
-                _model("gemini-carbon", "Gemini Carbon", _STD_EFFORTS, "low"),
+                _model("gemini-helium-low", "Gemini Helium (Low)", ["low"], "low", source="agy_models_cli", verified=True),
+                _model("gemini-helium-medium", "Gemini Helium (Medium)", ["medium"], "medium", source="agy_models_cli", verified=True),
+                _model("gemini-helium-high", "Gemini Helium (High)", ["high"], "high", source="agy_models_cli", verified=True),
+                _model("gemini-helium-xhigh", "Gemini Helium (XHigh)", ["xhigh"], "xhigh", source="agy_models_cli", verified=True),
+                _model("gemini-4-hydrogen-low", "Gemini Hydrogen (Low)", ["low"], "low", source="agy_models_cli", verified=True),
+                _model("gemini-4-hydrogen-medium", "Gemini Hydrogen (Medium)", ["medium"], "medium", source="agy_models_cli", verified=True),
+                _model("gemini-4-hydrogen-high", "Gemini Hydrogen (High)", ["high"], "high", source="agy_models_cli", verified=True),
+                _model("gemini-4-hydrogen-xhigh", "Gemini Hydrogen (XHigh)", ["xhigh"], "xhigh", source="agy_models_cli", verified=True),
             ],
             "flags": {"model": "--model", "effort": "--effort"},
         },
@@ -84,19 +97,19 @@ DEFAULT_CATALOG: dict[str, Any] = {
     # Editable defaults (data, not logic). Which model sits in which tier is the operator's call.
     "presets": {
         "fast": {
-            "claude": {"model": "haiku", "effort": "low"},
+            "claude": {"model": "sonnet", "effort": "low"},
             "codex": {"model": "gpt-6-luna", "effort": "low"},
-            "antigravity": {"model": "gemini-carbon", "effort": "low"},
+            "antigravity": {"model": "gemini-helium-low", "effort": "low"},
         },
         "balanced": {
             "claude": {"model": "sonnet", "effort": "high"},
-            "codex": {"model": "gpt-6.2-astra", "effort": "medium"},
-            "antigravity": {"model": "gemini-helium", "effort": "medium"},
+            "codex": {"model": "gpt-6.2-sol", "effort": "medium"},
+            "antigravity": {"model": "gemini-helium-medium", "effort": "medium"},
         },
         "max_intelligence": {
             "claude": {"model": "opus", "effort": "xhigh"},
             "codex": {"model": "gpt-6.3-astra", "effort": "xhigh"},
-            "antigravity": {"model": "gemini-4-neon", "effort": "xhigh"},
+            "antigravity": {"model": "gemini-4-hydrogen-xhigh", "effort": "xhigh"},
         },
     },
 }
@@ -256,10 +269,17 @@ def resolve_provider_configs(
                     continue
                 cfg["enabled"] = override["enabled"]
             model_given = "model" in override and override["model"] not in (None, "")
+            effort_given = "effort" in override and override["effort"] not in (None, "")
             if model_given:
-                cfg["model"] = override["model"]  # the preset's effort is kept; validation below rejects a mismatch
-            if "effort" in override and override["effort"] not in (None, ""):
+                cfg["model"] = override["model"]
+            if effort_given:
                 cfg["effort"] = override["effort"]
+            elif model_given:
+                # If the newly chosen model slug encodes a single allowed effort (e.g. agy.exe slugs),
+                # adopt that model's default_effort rather than rejecting with 422.
+                chosen = _model_entry(catalog, provider, str(cfg["model"]))
+                if chosen and str(cfg["effort"]) not in chosen["efforts"]:
+                    cfg["effort"] = chosen["default_effort"]
         model = str(cfg["model"])
         if not MODEL_ID_RE.match(model):
             details.append({"field": f"{field}.model", "msg": "invalid model id (letters, digits and . _ : / - only; must not start with '-')"})
@@ -308,7 +328,12 @@ def build_model_args(
         else:
             warnings.append(f"{provider}: {model_flag} not supported by the installed CLI; model left to its default")
     if effort is not None:
-        if effort_ok:
+        # Real agy.exe model slugs already encode effort (`gemini-helium-low/medium/high/xhigh`);
+        # omit --effort when encoded in the slug to avoid conflicting flags.
+        encoded_in_agy_slug = provider == "antigravity" and bool(model and re.search(r"-(?:none|low|medium|high|xhigh|max)$", model))
+        if encoded_in_agy_slug:
+            pass
+        elif effort_ok:
             args += ["-c", f'model_reasoning_effort="{effort}"'] if provider == "codex" else ["--effort", effort]
         else:
             warnings.append(f"{provider}: reasoning effort not supported by the installed CLI; left to its default")

@@ -11,7 +11,7 @@ import {
   type IntelligencePreset,
 } from '../models';
 import { PROVIDER_DOT, PROVIDER_IDS } from '../providers';
-import type { ProjectManifest, ProviderId } from '../types';
+import type { ProjectManifest, ProviderId, ProviderStatus } from '../types';
 import type { ComposerConfig, ExecutionModeV2, ModelOption, ProviderExecutionMode, ProviderSelection, ReasoningEffort } from '../v2Types';
 import { ALL_PROJECTS } from './Sidebar';
 
@@ -27,6 +27,7 @@ interface Props {
   catalogSource: 'live_api' | 'default_catalog';
   executionModes?: Record<ProviderId, ProviderExecutionMode>;
   presetsOverride?: Partial<Record<IntelligencePreset, Record<ProviderId, ProviderSelection>>>;
+  providersStatus?: ProviderStatus[];
   projects: ProjectManifest[];
   activeProjectId: string;
   onSelectProject: (id: string) => void;
@@ -44,6 +45,7 @@ export function Composer({
   catalogSource,
   executionModes,
   presetsOverride,
+  providersStatus,
   projects,
   activeProjectId,
   onSelectProject,
@@ -191,36 +193,45 @@ export function Composer({
                 const selectedModel = list.find((m) => m.id === sel.model);
                 const isSingleTarget = config.mode === 'single' && config.primary === pid;
                 const execMode = executionModes?.[pid] ?? 'local_cli';
+                const pHealth = providersStatus?.find((p) => p.id === pid);
+                const stateLabel = pHealth?.paused ? 'paused' : pHealth?.state ?? 'unknown';
+                const stateBad = pHealth?.paused || ['quota_exhausted', 'rate_limited', 'auth_required', 'offline'].includes(stateLabel);
+                const activeOn = config.mode === 'single' ? isSingleTarget : sel.enabled;
                 return (
                   <div
                     key={pid}
-                    className="space-y-1.5 rounded-lg border border-[#232630] bg-[#12141A] px-2.5 py-2"
+                    className={`space-y-1.5 rounded-lg border px-2.5 py-2 ${activeOn ? 'border-[#232630] bg-[#12141A]' : 'border-[#1B1D24] bg-[#0F1014] opacity-75'}`}
                   >
                     <div className="flex flex-wrap items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          config.mode === 'single'
-                            ? onConfigChange({ ...config, primary: pid })
-                            : setProviderField(pid, { enabled: !sel.enabled })
-                        }
-                        className="flex w-28 shrink-0 items-center gap-2 text-left text-[12px] font-medium text-zinc-200"
-                      >
-                        <span
-                          className={`h-2 w-2 rounded-full ${
-                            (config.mode === 'single' ? isSingleTarget : sel.enabled) ? PROVIDER_DOT[pid] : 'bg-zinc-600'
-                          }`}
+                      <label className="flex w-32 shrink-0 cursor-pointer items-center gap-2 text-left text-[12px] font-medium text-zinc-200">
+                        <input
+                          type={config.mode === 'single' ? 'radio' : 'checkbox'}
+                          name="nexus-primary-provider"
+                          aria-label={config.mode === 'single' ? `Select ${providerDisplay(pid)}` : `Enable ${providerDisplay(pid)}`}
+                          checked={activeOn}
+                          onChange={() =>
+                            config.mode === 'single'
+                              ? onConfigChange({ ...config, primary: pid })
+                              : setProviderField(pid, { enabled: !sel.enabled })
+                          }
+                          className="h-3.5 w-3.5 accent-emerald-500"
                         />
-                        <span className={(config.mode === 'single' ? isSingleTarget : sel.enabled) ? '' : 'text-zinc-500'}>
-                          {providerDisplay(pid)}
-                        </span>
-                      </button>
+                        <span className={`h-2 w-2 rounded-full ${activeOn ? PROVIDER_DOT[pid] : 'bg-zinc-600'}`} />
+                        <span className={activeOn ? '' : 'text-zinc-500'}>{providerDisplay(pid)}</span>
+                      </label>
 
                       <select
                         aria-label={`${providerDisplay(pid)} model`}
                         value={list.some((m) => m.id === sel.model) ? sel.model : '__custom__'}
                         onChange={(e) => {
-                          if (e.target.value !== '__custom__') setProviderField(pid, { model: e.target.value });
+                          if (e.target.value !== '__custom__') {
+                            const nextModel = list.find((m) => m.id === e.target.value);
+                            const patch: Partial<{ model: string; effort: ReasoningEffort }> = { model: e.target.value };
+                            if (nextModel && !nextModel.efforts.includes(sel.effort)) {
+                              patch.effort = nextModel.defaultEffort ?? nextModel.efforts[0];
+                            }
+                            setProviderField(pid, patch);
+                          }
                         }}
                         className="min-w-0 flex-1 rounded-md border border-[#2A2E3A] bg-[#0D0F13] px-2 py-1 text-[11.5px] text-zinc-200 focus:border-zinc-500 focus:outline-none"
                       >
@@ -248,10 +259,15 @@ export function Composer({
                       </select>
                     </div>
                     <div className="flex items-center justify-between gap-2 pl-4 font-mono text-[9.5px] text-zinc-500">
-                      <span>
-                        {execMode}
+                      <span className="flex items-center gap-1.5">
+                        <span>{execMode}</span>
+                        {pHealth && (
+                          <span className={`rounded px-1 py-0.5 ${stateBad ? 'bg-red-500/15 text-red-300' : stateLabel === 'available' ? 'bg-emerald-500/10 text-emerald-300' : 'bg-zinc-800 text-zinc-400'}`}>
+                            {stateLabel}
+                          </span>
+                        )}
                         {selectedModel?.verified === false && (
-                          <span className="ml-1.5 rounded bg-amber-500/10 px-1 py-0.5 text-amber-300/90">unverified id</span>
+                          <span className="rounded bg-amber-500/10 px-1 py-0.5 text-amber-300/90">unverified id</span>
                         )}
                       </span>
                       <input

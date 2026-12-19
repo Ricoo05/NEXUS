@@ -85,16 +85,21 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(claude["flags"], {"model": "--model", "effort": "--effort", "verified": False})
         self.assertTrue(claude["custom_model_allowed"])
         self.assertEqual({m["id"] for m in claude["models"]}, {"opus", "sonnet", "fable", "haiku"})
-        self.assertIn("ultracode", claude["efforts"])
+        self.assertEqual(claude["efforts"], ["low", "medium", "high", "xhigh", "max"])
         self.assertEqual(payload["providers"]["codex"]["efforts"], ["low", "medium", "high", "xhigh"])
         self.assertEqual(payload["providers"]["codex"]["flags"]["model"], "-m")
         self.assertEqual(set(payload["presets"]), {"fast", "balanced", "max_intelligence"})
         self.assertEqual(claude["health"], {"installed": True})
 
-    def test_catalog_never_claims_to_be_verified(self) -> None:
+    def test_catalog_only_marks_verified_sources_as_verified(self) -> None:
         payload = models_payload(self.catalog)
-        for provider in payload["providers"].values():
-            self.assertTrue(all(m["verified"] is False and m["source"] == "user_specified" for m in provider["models"]))
+        for pid, provider in payload["providers"].items():
+            for m in provider["models"]:
+                if m["verified"]:
+                    self.assertIn(m["source"], {"live_verified", "agy_models_cli"}, msg=f"{pid}:{m['id']}")
+                else:
+                    self.assertIn(m["source"], {"user_specified", "cli_help_alias"}, msg=f"{pid}:{m['id']}")
+        self.assertTrue(all(m["verified"] is False for m in payload["providers"]["codex"]["models"]))
         verified = models_payload(self.catalog, verified_flags={"claude": {"model": True, "effort": True}})
         self.assertTrue(verified["providers"]["claude"]["flags"]["verified"])
         self.assertFalse(verified["providers"]["codex"]["flags"]["verified"])
@@ -108,11 +113,14 @@ class CatalogTests(unittest.TestCase):
     def test_overrides_win_and_keep_the_preset_effort(self) -> None:
         resolved = resolve_provider_configs(
             self.catalog, preset="max_intelligence",
-            overrides={"claude": {"model": "sonnet"}, "codex": {"enabled": False}, "antigravity": {"effort": "low"}},
+            overrides={"claude": {"model": "sonnet"}, "codex": {"enabled": False}, "antigravity": {"model": "gemini-helium-low", "effort": "low"}},
         )
         self.assertEqual(resolved["claude"], {"enabled": True, "model": "sonnet", "effort": "xhigh"})
         self.assertFalse(resolved["codex"]["enabled"])
-        self.assertEqual(resolved["antigravity"]["effort"], "low")
+        self.assertEqual(resolved["antigravity"], {"enabled": True, "model": "gemini-helium-low", "effort": "low"})
+        # Switching to an effort-encoded agy slug without specifying effort adopts its encoded effort.
+        auto_effort = resolve_provider_configs(self.catalog, preset="balanced", overrides={"antigravity": {"model": "gemini-4-hydrogen-xhigh"}})
+        self.assertEqual(auto_effort["antigravity"]["effort"], "xhigh")
 
     def test_custom_preset_only_enables_listed_providers(self) -> None:
         resolved = resolve_provider_configs(self.catalog, preset="custom", overrides={"claude": {"enabled": True, "model": "opus", "effort": "max"}})
@@ -154,7 +162,7 @@ class CatalogTests(unittest.TestCase):
             bad.write_text("{not json", encoding="utf-8")
             fallback = load_catalog(paths=[bad])
             self.assertTrue(fallback["warnings"])
-            self.assertEqual(fallback["providers"]["codex"]["default_model"], "gpt-6.3-astra")
+            self.assertEqual(fallback["providers"]["codex"]["default_model"], "gpt-6.2-sol")
 
 
 class FlagRoutingTests(unittest.TestCase):

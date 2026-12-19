@@ -301,6 +301,8 @@ class ClaudeAdapter:
             "--verbose",
             "--permission-mode",
             "acceptEdits",
+            "--permission-prompts",
+            "none",
             "--max-turns",
             "40",
         ]

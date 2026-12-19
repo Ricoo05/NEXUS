@@ -65,6 +65,25 @@ class UnifiedIntegrationTests(unittest.TestCase):
                 self.assertTrue(coord.dispatch_ready)
                 self.assertIsNotNone(coord._launcher)
 
+    def test_agy_stream_json_and_effort_encoded_flags(self) -> None:
+        from nexus.council import extract_stream_text
+
+        delta = extract_stream_text('{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"Hi "}}')
+        self.assertEqual(delta, ("delta", "text", "Hi "))
+        final = extract_stream_text('{"event":"result","result":{"status":"SUCCESS","response":"Hi there"}}')
+        self.assertEqual(final, ("final", "text", "Hi there"))
+        args, warnings = model_catalog.build_model_args("antigravity", "gemini-helium-low", "low")
+        self.assertEqual(args, ["--model", "gemini-helium-low"])
+        self.assertEqual(warnings, [])
+
+    def test_effective_state_preserves_quota_and_pause(self) -> None:
+        future = "2099-01-01T00:00:00Z"
+        now = "2026-12-19T12:00:00Z"
+        self.assertEqual(Coordinator._effective_state({"state": "quota_exhausted", "paused": False, "cooldown_until": None}, "available", now), "quota_exhausted")
+        self.assertEqual(Coordinator._effective_state({"state": "rate_limited", "paused": False, "cooldown_until": future}, "available", now), "rate_limited")
+        self.assertEqual(Coordinator._effective_state({"state": "available", "paused": True, "cooldown_until": None}, "available", now), "available")
+        self.assertEqual(Coordinator._effective_state({"state": "unknown", "paused": False, "cooldown_until": None}, "auth_required", now), "auth_required")
+
 
 if __name__ == "__main__":
     unittest.main()

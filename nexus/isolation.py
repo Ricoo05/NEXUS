@@ -122,8 +122,11 @@ _CREATE_NO_WINDOW = 0x08000000
 _CREATE_SUSPENDED = 0x00000004
 _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
 _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+_GENERIC_READ = 0x80000000
 _GENERIC_WRITE = 0x40000000
+_OPEN_EXISTING = 3
 _CREATE_ALWAYS = 2
+_FILE_SHARE_READ_WRITE = 0x00000003
 _FILE_ATTRIBUTE_NORMAL = 0x80
 _WAIT_TIMEOUT = 0x00000102
 _PIPE_ACCESS_INBOUND = 0x00000001
@@ -460,11 +463,14 @@ def run_in_appcontainer(
     allow_internet: bool = True,
     timeout_seconds: float = 30.0,
     interactive: bool = False,
+    on_line: object | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> IsolationResult:
     """Launch argv directly inside the specified AppContainer (no LoopbackExempt, no privateNetwork).
 
-    Always sanitizes the child environment via `build_worker_env` (stripping paid API keys by default)
-    and passes a UTF-16LE environment block so parent env vars never leak unintentionally.
+    Always sanitizes the child environment via `build_worker_env` (stripping paid API keys by default),
+    closes stdin to NUL (non-interactive), passes a UTF-16LE environment block, supports live line-by-line
+    streaming via `on_line`, and supports immediate Job Object cancellation via `cancel_event`.
     """
     _require_windows()
     if not argv:
@@ -498,6 +504,7 @@ def run_in_appcontainer(
     io_dir: Path | None = None
     out_file: Path | None = None
     err_file: Path | None = None
+    h_in = None
     h_out = None
     h_err = None
     if not interactive:
@@ -507,8 +514,10 @@ def run_in_appcontainer(
         err_file = io_dir / "stderr.log"
         sa = _SECURITY_ATTRIBUTES(ctypes.sizeof(_SECURITY_ATTRIBUTES), None, True)
         kernel32.CreateFileW.restype = wintypes.HANDLE
-        h_out = kernel32.CreateFileW(str(out_file), _GENERIC_WRITE, 1, ctypes.byref(sa), _CREATE_ALWAYS, _FILE_ATTRIBUTE_NORMAL, None)
-        h_err = kernel32.CreateFileW(str(err_file), _GENERIC_WRITE, 1, ctypes.byref(sa), _CREATE_ALWAYS, _FILE_ATTRIBUTE_NORMAL, None)
+        # Bind stdin explicitly to NUL so non-interactive CLIs never block waiting for input.
+        h_in = kernel32.CreateFileW("NUL", _GENERIC_READ, _FILE_SHARE_READ_WRITE, ctypes.byref(sa), _OPEN_EXISTING, _FILE_ATTRIBUTE_NORMAL, None)
+        h_out = kernel32.CreateFileW(str(out_file), _GENERIC_WRITE, _FILE_SHARE_READ_WRITE, ctypes.byref(sa), _CREATE_ALWAYS, _FILE_ATTRIBUTE_NORMAL, None)
+        h_err = kernel32.CreateFileW(str(err_file), _GENERIC_WRITE, _FILE_SHARE_READ_WRITE, ctypes.byref(sa), _CREATE_ALWAYS, _FILE_ATTRIBUTE_NORMAL, None)
 
     attr_size = ctypes.c_size_t(0)
     kernel32.InitializeProcThreadAttributeList.argtypes = [
@@ -545,9 +554,9 @@ def run_in_appcontainer(
         ):
             raise RuntimeError(f"UpdateProcThreadAttribute failed: {ctypes.get_last_error()}")
         if not interactive:
-            if any(handle in (None, _INVALID_HANDLE_VALUE) for handle in (h_out, h_err)):
-                raise PermissionError("could not open isolated worker output handles")
-            handles = (wintypes.HANDLE * 2)(h_out, h_err)
+            if any(handle in (None, _INVALID_HANDLE_VALUE) for handle in (h_in, h_out, h_err)):
+                raise PermissionError("could not open isolated worker stdio handles")
+            handles = (wintypes.HANDLE * 3)(h_in, h_out, h_err)
             if not kernel32.UpdateProcThreadAttribute(attr_buf, 0, _PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
                                                       handles, ctypes.sizeof(handles), None, None):
                 raise ctypes.WinError(ctypes.get_last_error())
@@ -558,7 +567,7 @@ def run_in_appcontainer(
             si.StartupInfo.dwFlags = _STARTF_USESTDHANDLES
             si.StartupInfo.hStdOutput = h_out
             si.StartupInfo.hStdError = h_err
-            si.StartupInfo.hStdInput = None
+            si.StartupInfo.hStdInput = h_in
         si.lpAttributeList = ctypes.cast(attr_buf, ctypes.c_void_p)
         pi = _PROCESS_INFORMATION()
 
@@ -593,9 +602,59 @@ def run_in_appcontainer(
                     raise ctypes.WinError(failure)
                 if kernel32.ResumeThread(pi.hThread) == 0xFFFFFFFF:
                     raise ctypes.WinError(ctypes.get_last_error())
-                wait_ms = 0xFFFFFFFF if interactive else int(max(timeout_seconds, 1.0) * 1000)
-                wait_res = kernel32.WaitForSingleObject(pi.hProcess, wait_ms)
-                if wait_res == _WAIT_TIMEOUT:
+                cancelled = False
+                if interactive:
+                    wait_res = kernel32.WaitForSingleObject(pi.hProcess, 0xFFFFFFFF)
+                elif on_line is None and cancel_event is None:
+                    wait_res = kernel32.WaitForSingleObject(pi.hProcess, int(max(timeout_seconds, 1.0) * 1000))
+                else:
+                    import time as _time
+                    deadline = _time.monotonic() + max(timeout_seconds, 1.0)
+                    pos = 0
+                    partial_buf = ""
+                    wait_res = _WAIT_TIMEOUT
+                    def _drain_stdout(flush_last: bool = False) -> None:
+                        nonlocal pos, partial_buf
+                        if on_line is None or out_file is None or not out_file.exists():
+                            return
+                        try:
+                            with open(out_file, "r", encoding="utf-8", errors="replace") as f:
+                                f.seek(pos)
+                                chunk = f.read()
+                                pos = f.tell()
+                        except OSError:
+                            return
+                        if chunk:
+                            partial_buf += chunk
+                            lines = partial_buf.split("\n")
+                            partial_buf = lines.pop()
+                            for ln in lines:
+                                on_line(ln.rstrip("\r"))
+                        if flush_last and partial_buf:
+                            on_line(partial_buf.rstrip("\r"))
+                            partial_buf = ""
+                    cancelled = False
+                    while True:
+                        _drain_stdout(False)
+                        if cancel_event is not None and cancel_event.is_set():
+                            kernel32.TerminateProcess(pi.hProcess, 130)
+                            cancelled = True
+                            wait_res = kernel32.WaitForSingleObject(pi.hProcess, 2000)
+                            break
+                        remaining_ms = int((deadline - _time.monotonic()) * 1000)
+                        if remaining_ms <= 0:
+                            wait_res = _WAIT_TIMEOUT
+                            break
+                        step_ms = min(120, remaining_ms)
+                        wr = kernel32.WaitForSingleObject(pi.hProcess, step_ms)
+                        if wr != _WAIT_TIMEOUT:
+                            wait_res = wr
+                            break
+                    _drain_stdout(True)
+                if cancelled:
+                    timed_out = False
+                    exit_code = 130
+                elif wait_res == _WAIT_TIMEOUT:
                     timed_out = True
                     exit_code = 124
                 else:
@@ -616,6 +675,8 @@ def run_in_appcontainer(
         kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
         kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
         kernel32.LocalFree.restype = wintypes.HLOCAL
+        if h_in is not None:
+            kernel32.CloseHandle(h_in)
         if h_out is not None:
             kernel32.CloseHandle(h_out)
         if h_err is not None:

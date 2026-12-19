@@ -10,15 +10,23 @@ export const EXECUTION_MODES: Array<{ id: ExecutionModeV2; label: string; short:
   { id: 'single', label: 'Single AI', short: 'Single AI', description: 'Send directly to one selected primary provider.' },
 ];
 
-/** Fallback catalog used ONLY when GET /api/models is unavailable. Marked verified: false honestly. */
+/** Fallback catalog used ONLY when GET /api/models is unavailable. */
 export const DEFAULT_MODELS: ModelOption[] = [
-  { id: 'opus-5.5', label: 'Opus 5.5', provider: 'claude', efforts: [...EFFORT_LEVELS], defaultEffort: 'high', source: 'fallback', verified: false },
-  { id: 'sonnet-5.5', label: 'Sonnet 5.5', provider: 'claude', efforts: [...EFFORT_LEVELS], defaultEffort: 'medium', source: 'fallback', verified: false },
-  { id: 'fable-5.2', label: 'Fable 5.2', provider: 'claude', efforts: [...EFFORT_LEVELS], defaultEffort: 'low', source: 'fallback', verified: false },
-  { id: 'gpt-6.3-astra', label: 'GPT-6.3 Astra', provider: 'codex', efforts: [...EFFORT_LEVELS], defaultEffort: 'high', source: 'fallback', verified: false },
-  { id: 'gpt-6.2-sol', label: 'GPT-6.2 Sol', provider: 'codex', efforts: [...EFFORT_LEVELS], defaultEffort: 'medium', source: 'fallback', verified: false },
-  { id: 'gemini-4-neon', label: 'Gemini 4 Neon', provider: 'antigravity', efforts: [...EFFORT_LEVELS], defaultEffort: 'high', source: 'fallback', verified: false },
-  { id: 'gemini-helium', label: 'Gemini Helium', provider: 'antigravity', efforts: [...EFFORT_LEVELS], defaultEffort: 'high', source: 'fallback', verified: false },
+  { id: 'sonnet', label: 'Sonnet 5.5', provider: 'claude', efforts: [...EFFORT_LEVELS], defaultEffort: 'high', source: 'fallback', verified: true },
+  { id: 'opus', label: 'Opus 5.5', provider: 'claude', efforts: [...EFFORT_LEVELS], defaultEffort: 'high', source: 'fallback', verified: false },
+  { id: 'fable', label: 'Fable 5.2', provider: 'claude', efforts: [...EFFORT_LEVELS], defaultEffort: 'high', source: 'fallback', verified: false },
+  { id: 'haiku', label: 'Haiku 5.5', provider: 'claude', efforts: [...EFFORT_LEVELS], defaultEffort: 'low', source: 'fallback', verified: false },
+  { id: 'gpt-6.3-astra', label: 'GPT-6.3 Astra', provider: 'codex', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'high', source: 'fallback', verified: false },
+  { id: 'gpt-6.2-sol', label: 'GPT-6.2 Sol', provider: 'codex', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'medium', source: 'fallback', verified: false },
+  { id: 'gpt-6-luna', label: 'GPT-6 Luna', provider: 'codex', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'low', source: 'fallback', verified: false },
+  { id: 'gemini-helium-low', label: 'Gemini Helium (Low)', provider: 'antigravity', efforts: ['low'], defaultEffort: 'low', source: 'fallback', verified: true },
+  { id: 'gemini-helium-medium', label: 'Gemini Helium (Medium)', provider: 'antigravity', efforts: ['medium'], defaultEffort: 'medium', source: 'fallback', verified: true },
+  { id: 'gemini-helium-high', label: 'Gemini Helium (High)', provider: 'antigravity', efforts: ['high'], defaultEffort: 'high', source: 'fallback', verified: true },
+  { id: 'gemini-helium-xhigh', label: 'Gemini Helium (XHigh)', provider: 'antigravity', efforts: ['xhigh'], defaultEffort: 'xhigh', source: 'fallback', verified: true },
+  { id: 'gemini-4-hydrogen-low', label: 'Gemini Hydrogen (Low)', provider: 'antigravity', efforts: ['low'], defaultEffort: 'low', source: 'fallback', verified: true },
+  { id: 'gemini-4-hydrogen-medium', label: 'Gemini Hydrogen (Medium)', provider: 'antigravity', efforts: ['medium'], defaultEffort: 'medium', source: 'fallback', verified: true },
+  { id: 'gemini-4-hydrogen-high', label: 'Gemini Hydrogen (High)', provider: 'antigravity', efforts: ['high'], defaultEffort: 'high', source: 'fallback', verified: true },
+  { id: 'gemini-4-hydrogen-xhigh', label: 'Gemini Hydrogen (XHigh)', provider: 'antigravity', efforts: ['xhigh'], defaultEffort: 'xhigh', source: 'fallback', verified: true },
 ];
 
 export function modelsForProvider(catalog: ModelOption[], provider: ProviderId): ModelOption[] {
@@ -37,17 +45,17 @@ export const PRESETS: Record<IntelligencePreset, { label: string; description: s
     label: 'Fast',
     description: 'Low-latency models & light reasoning',
     models: {
-      claude: { enabled: true, model: 'fable-5.2', effort: 'low' },
-      antigravity: { enabled: true, model: 'gemini-helium', effort: 'low' },
-      codex: { enabled: true, model: 'gpt-6.2-sol', effort: 'low' },
+      claude: { enabled: true, model: 'sonnet', effort: 'low' },
+      antigravity: { enabled: true, model: 'gemini-helium-low', effort: 'low' },
+      codex: { enabled: true, model: 'gpt-6-luna', effort: 'low' },
     },
   },
   balanced: {
     label: 'Balanced',
     description: 'Daily coding quality & steady speed',
     models: {
-      claude: { enabled: true, model: 'sonnet-5.5', effort: 'medium' },
-      antigravity: { enabled: true, model: 'gemini-helium', effort: 'high' },
+      claude: { enabled: true, model: 'sonnet', effort: 'high' },
+      antigravity: { enabled: true, model: 'gemini-helium-medium', effort: 'medium' },
       codex: { enabled: true, model: 'gpt-6.2-sol', effort: 'medium' },
     },
   },
@@ -55,8 +63,8 @@ export const PRESETS: Record<IntelligencePreset, { label: string; description: s
     label: 'Max Intelligence',
     description: 'Flagship models & maximum reasoning',
     models: {
-      claude: { enabled: true, model: 'opus-5.5', effort: 'max' },
-      antigravity: { enabled: true, model: 'gemini-4-neon', effort: 'xhigh' },
+      claude: { enabled: true, model: 'opus', effort: 'xhigh' },
+      antigravity: { enabled: true, model: 'gemini-4-hydrogen-xhigh', effort: 'xhigh' },
       codex: { enabled: true, model: 'gpt-6.3-astra', effort: 'xhigh' },
     },
   },
@@ -67,8 +75,8 @@ export const DEFAULT_COMPOSER_CONFIG: ComposerConfig = {
   primary: 'claude',
   preset: 'balanced',
   providers: {
-    claude: { enabled: true, model: 'sonnet-5.5', effort: 'medium' },
-    antigravity: { enabled: true, model: 'gemini-helium', effort: 'high' },
+    claude: { enabled: true, model: 'sonnet', effort: 'high' },
+    antigravity: { enabled: true, model: 'gemini-helium-medium', effort: 'medium' },
     codex: { enabled: true, model: 'gpt-6.2-sol', effort: 'medium' },
   },
 };

@@ -137,7 +137,8 @@ describe('NEXUS V2 Codex-style Desktop UI', () => {
     expect(screen.getByRole('button', { name: 'Max Intelligence' })).toBeTruthy();
     expect(screen.getByText(/Opus 5.5/i)).toBeTruthy();
     expect(screen.getByText(/GPT-6.3 Astra/i)).toBeTruthy();
-    expect(screen.getByText(/Gemini 4 Neon/i)).toBeTruthy();
+    expect(screen.getByText(/Gemini Helium \(Medium\)/i)).toBeTruthy();
+    expect(screen.getByLabelText('Enable Codex')).toBeTruthy();
     expect(screen.getByLabelText('Claude effort')).toBeTruthy();
   });
 

@@ -105,6 +105,9 @@ export interface ThreadMessage {
   source?: 'live_api' | 'plan_fallback';
   dispatchBlockedReason?: string;
   streaming?: boolean;
+  synthesisStarted?: boolean;
+  startedAtMs?: number;
+  errorText?: string;
 }
 
 export interface ThreadRecord {

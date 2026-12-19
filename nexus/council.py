@@ -73,7 +73,8 @@ class AgentRequest:
     worktree: Path | None = None
     allowed_paths: tuple[str, ...] = ()
     session_id: str | None = None
-    timeout_seconds: int = 600
+    timeout_seconds: int = 120
+    cancel_event: threading.Event | None = None
 
 
 @dataclass
@@ -145,6 +146,7 @@ class LaunchSpec:
     cwd: Path | None
     timeout_seconds: int
     provider: str
+    cancel_event: threading.Event | None = None
 
 
 # Launcher(spec, on_line) -> exit code. Implemented by the isolation layer (Codex lane); on_line gets each output line.
@@ -168,6 +170,18 @@ def extract_stream_text(line: str) -> tuple[str, str, str] | None:
     if not isinstance(obj, dict):
         return None
     kind_t = str(obj.get("type", ""))
+    event_t = str(obj.get("event", ""))
+    # Antigravity CLI (`agy.exe --output-format stream-json`) real schema.
+    if event_t == "step_update" and isinstance(obj.get("step_update"), dict):
+        su = obj["step_update"]
+        if su.get("step_type") == "agent_response" and isinstance(su.get("text_delta"), str) and su["text_delta"]:
+            return ("delta", "text", su["text_delta"])
+        return None
+    if event_t == "result" and isinstance(obj.get("result"), dict):
+        res_obj = obj["result"]
+        if str(res_obj.get("status", "")).upper() == "SUCCESS" and isinstance(res_obj.get("response"), str):
+            return ("final", "text", res_obj["response"])
+        return None
     if kind_t == "stream_event":
         delta = (obj.get("event") or {}).get("delta") or {}
         if delta.get("type") == "text_delta" and delta.get("text"):
@@ -245,12 +259,14 @@ class CliRunner:
             else:
                 final.append(text)
 
-        code = self.launcher(LaunchSpec(argv=argv, cwd=request.worktree, timeout_seconds=request.timeout_seconds, provider=request.provider), on_line)
+        code = self.launcher(LaunchSpec(argv=argv, cwd=request.worktree, timeout_seconds=request.timeout_seconds, provider=request.provider, cancel_event=request.cancel_event), on_line)
         duration = int((time.monotonic() - started) * 1000)
         text = (final[-1] if final else "".join(deltas) if deltas else "\n".join(messages)).strip()
         reasoning_text = "".join(reasoning).strip() or None
         if code == 0:
             return AgentOutcome(status="ok", text=redact_text(text or "\n".join(raw)[-4000:]), reasoning_summary=reasoning_text, duration_ms=duration, warnings=warnings)
+        if code == 130:
+            return AgentOutcome(status="failed", error_code="cancelled", text=redact_text(text or "Cancelled by operator."), duration_ms=duration, warnings=warnings)
         error = adapter.classify_error(code, "\n".join(raw))
         status = "quota" if error in {"quota_exhausted", "rate_limited"} else "timeout" if error == "timeout" else "failed"
         return AgentOutcome(status=status, error_code=error, text=redact_text(text), duration_ms=duration, warnings=warnings)
@@ -433,8 +449,18 @@ class Orchestrator:
         self._runs = ThreadPoolExecutor(max_workers=4, thread_name_prefix="nexus-run")
         self._cond = threading.Condition()
         self._active: dict[str, str] = {}  # thread_id -> message_id
+        self._cancel: dict[str, threading.Event] = {}  # message_id -> cancel event
         self._done: dict[str, threading.Event] = {}
         self._lock = threading.Lock()
+
+    def cancel_message(self, thread_id: str, message_id: str | None = None) -> bool:
+        with self._lock:
+            target = message_id or self._active.get(thread_id)
+            ev = self._cancel.get(target) if target else None
+        if ev is None:
+            return False
+        ev.set()
+        return True
 
     # --- threads -------------------------------------------------------------------------------------------------
     def create_thread(self, project_id: str, title: str = "") -> dict[str, Any]:
@@ -503,6 +529,7 @@ class Orchestrator:
                 "provider_configs": configs, "primary": primary, "agents": {}, "synthesis": None, "failover": [], "diff": None,
             }
             self._active[thread_id] = message["id"]
+            self._cancel[message["id"]] = threading.Event()
             self._done[message["id"]] = threading.Event()
         history = [m for m in self.store.list_messages(thread_id) if m.get("status") in {"done", "failed"}]
         self.store.save_message(message)
@@ -589,6 +616,7 @@ class Orchestrator:
             finally:
                 with self._lock:
                     self._active.pop(message["thread_id"], None)
+                    self._cancel.pop(message["id"], None)
                 done = self._done.get(message["id"])
                 if done:
                     done.set()
@@ -604,11 +632,13 @@ class Orchestrator:
         cfg = message["provider_configs"][provider]
         worktree = self.worktree_for(message["project_id"], provider, part_id or "main") if (self.worktree_for and role == "split_part") else None
         allowed = tuple(self.allowed_paths_for(message["project_id"])) if self.allowed_paths_for else ()
+        with self._lock:
+            cancel_ev = self._cancel.get(message["id"])
         return AgentRequest(provider=provider, model=cfg["model"], effort=cfg["effort"], prompt=prompt, project_id=message["project_id"],
-                            role=role, part_id=part_id, worktree=worktree, allowed_paths=allowed)
+                            role=role, part_id=part_id, worktree=worktree, allowed_paths=allowed, cancel_event=cancel_ev)
 
     def _run_agent(self, message: dict[str, Any], runner: AgentRunner, request: AgentRequest, *, synth: bool = False) -> AgentOutcome:
-        self._emit(message, "agent_started", provider=request.provider, model=request.model, effort=request.effort, role=request.role, part_id=request.part_id)
+        self._emit(message, "agent_started", provider=request.provider, model=request.model, effort=request.effort, role=request.role, part_id=request.part_id, synth=synth)
 
         def emit(text: str, channel: str) -> None:
             if not text:
@@ -627,6 +657,7 @@ class Orchestrator:
         self._emit(
             message, "agent_done", provider=request.provider, status=outcome.status, text=outcome.text, error_code=outcome.error_code,
             duration_ms=outcome.duration_ms, usage=outcome.usage, diff_ref=outcome.diff_ref, part_id=request.part_id, warnings=outcome.warnings,
+            role=request.role, synth=synth,
         )
         return outcome
 
@@ -711,13 +742,25 @@ class Orchestrator:
         message["status"] = "failed"
 
     def _mode_council(self, message: dict[str, Any], runner: AgentRunner, base: str, chain: list[str]) -> None:
+        from concurrent.futures import as_completed
         requests = {p: self._request(message, p, base, "council_member") for p in chain}
-        futures = {p: self._pool.submit(self._run_agent, message, runner, requests[p]) for p in chain}
+        futures = {self._pool.submit(self._run_agent, message, runner, requests[p]): p for p in chain}
         outcomes: dict[str, AgentOutcome] = {}
-        for provider, future in futures.items():
-            outcomes[provider] = future.result()
+        for future in as_completed(futures):
+            provider = futures[future]
+            try:
+                outcomes[provider] = future.result()
+            except Exception as exc:  # noqa: BLE001
+                outcomes[provider] = AgentOutcome(status="failed", error_code="runner_error", text=redact_text(f"{type(exc).__name__}: {exc}")[:300])
             message["agents"][provider] = self._agent_record(requests[provider], outcomes[provider])
-        self.store.save_message(message)
+            self.store.save_message(message)
+        with self._lock:
+            cancel_ev = self._cancel.get(message["id"])
+        if cancel_ev is not None and cancel_ev.is_set():
+            message["status"] = "failed"
+            message["synthesis"] = {"provider": None, "status": "failed", "text": "Cancelled by operator.", "basis": []}
+            self._emit(message, "synthesis_done", provider=None, text="Cancelled by operator.", basis=[], status="failed")
+            return
         oks = [p for p in chain if outcomes[p].status == "ok"]
         if not oks:
             message["status"] = "failed"
@@ -738,6 +781,7 @@ class Orchestrator:
                 f"{listing}\n\nORIGINAL REQUEST:\n{message['prompt'].strip()}"
             )
             synth_request = self._request(message, synth_provider, synth_prompt, "synthesizer")
+            self._emit(message, "synthesis_started", provider=synth_provider, basis=oks)
             synth_outcome = self._run_agent(message, runner, synth_request, synth=True)
             if synth_outcome.status == "ok":
                 text, status = synth_outcome.text, "ok"

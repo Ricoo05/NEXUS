@@ -66,7 +66,7 @@ try {
         if (-not $NoBrowser) { [void](Open-NexusApp -Url $Url) }
         exit 0
       }
-      Start-Sleep -Milliseconds 350
+      Start-Sleep -Milliseconds 120
     }
     Show-NexusError -Message "NEXUS did not become healthy on port $Port. See $($P.LogDir)"
     exit 1
@@ -147,8 +147,8 @@ try {
   $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
   while ((Get-Date) -lt $deadline) {
     if ($proc.HasExited) { break }
-    if ((Test-NexusPort -Port $Port) -and (Get-NexusHealth -Port $Port)) { $healthy = $true; break }
-    Start-Sleep -Milliseconds 300
+    if ((Test-NexusPort -Port $Port -TimeoutMs 150) -and (Get-NexusHealth -Port $Port -TimeoutSec 2)) { $healthy = $true; break }
+    Start-Sleep -Milliseconds 100
   }
   if (-not $healthy) {
     $tail = Get-NexusLogTail -File $P.ErrLog -Lines 12

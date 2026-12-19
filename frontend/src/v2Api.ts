@@ -315,8 +315,25 @@ export async function deleteThread(id: string): Promise<void> {
   }
 }
 
+export async function cancelThreadMessage(threadId: string, messageId?: string): Promise<boolean> {
+  try {
+    const res = await fetch(`${API_BASE}/api/threads/${encodeURIComponent(threadId)}/cancel`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(messageId ? { message_id: messageId } : {}),
+    });
+    if (!res.ok) return false;
+    const data = (await res.json()) as { cancelled?: boolean };
+    return Boolean(data.cancelled);
+  } catch {
+    return false;
+  }
+}
+
 export interface StreamCallbacks {
   onAssistantUpdate: (msg: ThreadMessage) => void;
+  onReplacePlaceholder?: (oldId: string, newMsg: ThreadMessage) => void;
+  onMessageIdAssigned?: (messageId: string) => void;
 }
 
 /**
@@ -353,6 +370,8 @@ export async function sendThreadPrompt(
       content: '',
     })),
     streaming: true,
+    synthesisStarted: false,
+    startedAtMs: Date.now(),
     source: 'live_api',
   };
   callbacks.onAssistantUpdate({ ...initial });
@@ -377,12 +396,18 @@ export async function sendThreadPrompt(
       if (res.status === 202 || res.ok) {
         const body = (await res.json()) as { message_id?: string; stream_url?: string; simulated?: boolean };
         if (body.stream_url) {
+          const realId = body.message_id ?? assistantId;
           const streamMsg: ThreadMessage = {
             ...initial,
-            id: body.message_id ?? assistantId,
+            id: realId,
             simulated: Boolean(body.simulated ?? simulate),
           };
-          callbacks.onAssistantUpdate(streamMsg);
+          if (realId !== assistantId && callbacks.onReplacePlaceholder) {
+            callbacks.onReplacePlaceholder(assistantId, streamMsg);
+          } else {
+            callbacks.onAssistantUpdate(streamMsg);
+          }
+          callbacks.onMessageIdAssigned?.(realId);
           return await consumeContractSse(body.stream_url, streamMsg, callbacks, options?.signal);
         }
       }
@@ -543,6 +568,11 @@ async function consumeContractSse(
 
     switch (eventName) {
       case 'agent_started':
+        if (data.synth === true || data.role === 'synthesizer') {
+          current = { ...current, synthesisStarted: true };
+          callbacks.onAssistantUpdate(current);
+          break;
+        }
         if (pid) {
           upsertAgent(pid, {
             status: 'thinking',
@@ -565,6 +595,7 @@ async function consumeContractSse(
         }
         break;
       case 'agent_done':
+        if (data.synth === true || data.role === 'synthesizer') break;
         if (pid) {
           const prev = current.contributions?.find((c) => c.provider === pid)?.content ?? '';
           upsertAgent(pid, {
@@ -593,14 +624,19 @@ async function consumeContractSse(
         };
         callbacks.onAssistantUpdate(current);
         break;
+      case 'synthesis_started':
+        current = { ...current, synthesisStarted: true };
+        callbacks.onAssistantUpdate(current);
+        break;
       case 'synthesis_delta':
-        current = { ...current, content: current.content + String(data.text ?? '') };
+        current = { ...current, synthesisStarted: true, content: current.content + String(data.text ?? '') };
         callbacks.onAssistantUpdate(current);
         break;
       case 'synthesis_done':
         current = {
           ...current,
-          content: typeof data.text === 'string' ? data.text : current.content,
+          synthesisStarted: true,
+          content: typeof data.text === 'string' && data.text ? data.text : current.content,
           synthesisBasis: Array.isArray(data.basis) ? data.basis.map(String) : current.synthesisBasis,
         };
         callbacks.onAssistantUpdate(current);
@@ -627,48 +663,84 @@ async function consumeContractSse(
         }
         break;
       }
-      case 'error':
+      case 'error': {
+        const errMsg = `Run error (${String(data.code ?? 'error')}): ${String(data.msg ?? '')}`;
         current = {
           ...current,
-          content: current.content || `Run error (${String(data.code ?? 'error')}): ${String(data.msg ?? '')}`,
+          errorText: errMsg,
+          content: current.content || errMsg,
+          contributions: current.contributions?.map((c) => (c.status === 'thinking' ? { ...c, status: 'skipped' } : c)),
         };
         callbacks.onAssistantUpdate(current);
         break;
+      }
       case 'message_done':
         if (data.message && typeof data.message === 'object') {
           const expanded = expandContractMessage(data.message as Record<string, unknown>);
           const asst = expanded.find((m) => m.role === 'assistant');
           if (asst) {
-            current = { ...asst, streaming: false };
+            const preservedContent = asst.content || current.errorText || current.content;
+            const mergedContribs = (asst.contributions && asst.contributions.length > 0)
+              ? asst.contributions
+              : (current.contributions?.map((c) => (c.status === 'thinking' ? { ...c, status: 'skipped' as const } : c)) ?? []);
+            current = {
+              ...asst,
+              content: preservedContent,
+              errorText: current.errorText,
+              contributions: mergedContribs,
+              streaming: false,
+            };
             callbacks.onAssistantUpdate(current);
             return;
           }
         }
-        current = { ...current, streaming: false };
+        current = {
+          ...current,
+          streaming: false,
+          contributions: current.contributions?.map((c) => (c.status === 'thinking' ? { ...c, status: 'skipped' } : c)),
+        };
         callbacks.onAssistantUpdate(current);
         break;
     }
   };
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const frames = buffer.split(/\r?\n\r?\n/);
-    buffer = frames.pop() ?? '';
-    for (const frame of frames) {
-      let eventName = 'message';
-      const dataLines: string[] = [];
-      for (const line of frame.split(/\r?\n/)) {
-        if (line.startsWith(':')) continue;
-        if (line.startsWith('event:')) eventName = line.slice(6).trim();
-        else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const frames = buffer.split(/\r?\n\r?\n/);
+      buffer = frames.pop() ?? '';
+      for (const frame of frames) {
+        let eventName = 'message';
+        const dataLines: string[] = [];
+        for (const line of frame.split(/\r?\n/)) {
+          if (line.startsWith(':')) continue;
+          if (line.startsWith('event:')) eventName = line.slice(6).trim();
+          else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
+        }
+        if (dataLines.length) applyEvent(eventName, dataLines.join('\n'));
       }
-      if (dataLines.length) applyEvent(eventName, dataLines.join('\n'));
     }
+  } catch (err) {
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      const cancelled: ThreadMessage = {
+        ...current,
+        streaming: false,
+        content: current.content || '_Cancelled._',
+        contributions: current.contributions?.map((c) => (c.status === 'thinking' ? { ...c, status: 'skipped' } : c)),
+      };
+      callbacks.onAssistantUpdate(cancelled);
+      return cancelled;
+    }
+    throw err;
   }
 
-  const finalMsg: ThreadMessage = { ...current, streaming: false };
+  const finalMsg: ThreadMessage = {
+    ...current,
+    streaming: false,
+    contributions: current.contributions?.map((c) => (c.status === 'thinking' ? { ...c, status: 'skipped' } : c)),
+  };
   callbacks.onAssistantUpdate(finalMsg);
   return finalMsg;
 }
