@@ -26,6 +26,11 @@ def main(argv: list[str] | None = None) -> None:
     )
     parser.add_argument("--port", type=int, default=8765, help="Loopback port (the host is always 127.0.0.1).")
     parser.add_argument(
+        "--rotate-api-token",
+        action="store_true",
+        help="Replace the per-install API token (signs out every browser session and client).",
+    )
+    parser.add_argument(
         "--no-auto-shutdown",
         action="store_true",
         help="Disable the UI lifecycle watchdog (keep server running after the app window closes).",
@@ -51,6 +56,7 @@ def main(argv: list[str] | None = None) -> None:
         frontend_dist=dist,
         auto_unlock_live=True,
         auto_shutdown=not args.no_auto_shutdown,
+        rotate_api_token=args.rotate_api_token,
         shutdown_callback=_trigger_shutdown,
     )
     config = uvicorn.Config(app, host="127.0.0.1", port=args.port)

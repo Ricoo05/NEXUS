@@ -65,6 +65,9 @@ _PAID_API_ENV_VARS = frozenset({
 })
 
 
+_COORDINATOR_SECRET_ENV_VARS = frozenset({"NEXUS_API_TOKEN", "NEXUS_API_TOKEN_FILE"})
+
+
 def build_worker_env(
     base_env: dict[str, str] | None = None,
     *,
@@ -84,6 +87,9 @@ def build_worker_env(
         for key in list(src):
             if key.upper() in _PAID_API_ENV_VARS:
                 src.pop(key, None)
+    for key in list(src):  # the coordinator's own API secret never reaches a worker, whatever the flags say
+        if key.upper() in _COORDINATOR_SECRET_ENV_VARS:
+            src.pop(key, None)
     if worker_home is not None:
         if os.name == "nt":
             git_cmd = r"C:\Program Files\Git\cmd"

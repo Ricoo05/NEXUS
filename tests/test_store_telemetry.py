@@ -107,7 +107,7 @@ class TelemetryTests(unittest.TestCase):
         from fastapi.testclient import TestClient
         from nexus.api import create_app
 
-        with TestClient(create_app(self.path)) as client:
+        with TestClient(create_app(self.path, require_auth=False)) as client:
             tid = client.post("/api/threads", json={"project_id": "demo"}).json()["id"]
             path = f"/api/threads/{tid}"
             for prompt in (None, "  ", 42, [], {}):

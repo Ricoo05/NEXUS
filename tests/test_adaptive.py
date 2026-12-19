@@ -446,7 +446,7 @@ class FreshChatApiTests(unittest.TestCase):
         from fastapi.testclient import TestClient
         from nexus.api import create_app
         with tempfile.TemporaryDirectory() as tmp:
-            client = TestClient(create_app(Path(tmp) / "n.sqlite3"))
+            client = TestClient(create_app(Path(tmp) / "n.sqlite3", require_auth=False))
             self.assertTrue(client.get("/api/v1/settings").json()["settings"]["fresh_chat_per_topic"])
             thread = client.post("/api/threads", json={"project_id": "demo", "title": "t"}).json()
             first = client.post(f"/api/threads/{thread['id']}/messages", json={"simulate": True, "mode": "single", "prompt": "Explain how the SQLite write ahead log works and how checkpoints interact with readers"})

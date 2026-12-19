@@ -607,7 +607,7 @@ class GatingAndValidationTests(unittest.TestCase):
 class ApiTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
-        self.client = TestClient(create_app(Path(self.tmp.name) / "n.sqlite3"))
+        self.client = TestClient(create_app(Path(self.tmp.name) / "n.sqlite3", require_auth=False))
 
     def tearDown(self) -> None:
         self.client.close()
