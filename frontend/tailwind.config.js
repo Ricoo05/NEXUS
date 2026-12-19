@@ -13,6 +13,7 @@ export default {
           2: '#171b22',
           border: '#232934',
         },
+        claude: '#d97757',
         codex: '#10a37f',
         antigravity: '#4285f4',
       },

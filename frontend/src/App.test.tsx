@@ -30,6 +30,7 @@ describe('NEXUS Command Center', () => {
               pending_approvals: 0,
               task_counts: { total: 0, done: 0, running: 0, queued: 0, blocked: 0 },
               providers: [
+                { id: 'claude', state: 'unknown', installed: true, authentication: 'unknown', version: 'unknown', quota: 'unknown', billing: 'unknown', paused: false, cooldown_until: null, last_error: null, last_checked_at: null },
                 { id: 'codex', state: 'unknown', installed: true, authentication: 'unknown', version: 'unknown', quota: 'unknown', billing: 'unknown', paused: false, cooldown_until: null, last_error: null, last_checked_at: null },
                 { id: 'antigravity', state: 'unknown', installed: true, authentication: 'unknown', version: 'unknown', quota: 'unknown', billing: 'unknown', paused: false, cooldown_until: null, last_error: null, last_checked_at: null },
               ],

@@ -6,11 +6,18 @@ from pathlib import Path
 import secrets
 from typing import Any
 
-from .adapters import AntigravityAdapter, CodexAdapter, SimulatedAdapter
+from .adapters import AntigravityAdapter, ClaudeAdapter, CodexAdapter, SimulatedAdapter
 from .events_parser import parse_provider_stream
 from .failover import FailoverController
 from .planning import Task as PlanTask, normalized_path, ready_candidates, scopes_overlap
-from .router import compute_backoff_seconds, decompose_master_prompt, next_cooldown_iso, select_provider
+from .router import (
+    compute_backoff_seconds,
+    decompose_master_prompt,
+    is_provider_available,
+    next_cooldown_iso,
+    resolve_provider_order,
+    select_provider,
+)
 from .store import VALID_PROVIDERS, Store, utc_now
 from .worker import build_completion_artifact, collect_worktree_changes, guard_real_dispatch, verify_scope_paths
 
@@ -25,14 +32,34 @@ class Coordinator:
         local_tools: Path | None = None,
         simulated_adapters: dict[str, SimulatedAdapter] | None = None,
         isolation_verified_for_auth: bool = False,
+        provider_order: str | tuple[str, ...] | None = None,
+        profile_root: Path | None = None,
     ):
         self.store = Store(database)
         self.local_tools = local_tools
         self.isolation_verified_for_auth = isolation_verified_for_auth
         self.simulated_adapters = simulated_adapters or {}
+        self._explicit_provider_order = provider_order
+        self.claude_adapter = ClaudeAdapter(profile_root=profile_root)
         self.codex_adapter = CodexAdapter()
         self.antigravity_adapter = AntigravityAdapter(local_tools=local_tools)
-        self.failover = FailoverController(self.store)
+        self.adapters = {
+            "claude": self.claude_adapter,
+            "antigravity": self.antigravity_adapter,
+            "codex": self.codex_adapter,
+        }
+        self.failover = FailoverController(self.store, provider_order)
+
+    @property
+    def provider_order(self) -> tuple[str, ...]:
+        """Failover order: CLI flag > NEXUS_PROVIDER_ORDER env var > stored setting > claude,antigravity,codex."""
+        return resolve_provider_order(
+            self._explicit_provider_order, settings_value=self.store.get_settings().get("provider_order")
+        )
+
+    def eligible_provider_ids(self) -> list[str]:
+        now = utc_now()
+        return [p["id"] for p in self.store.list_providers() if is_provider_available(p, now)]
 
     @property
     def dispatch_ready(self) -> bool:
@@ -59,7 +86,16 @@ class Coordinator:
         """Run redacted CLI discovery without calling models or exposing credentials."""
         now = utc_now()
         out = []
-        for pid, adapter in (("codex", self.codex_adapter), ("antigravity", self.antigravity_adapter)):
+        for pid in self.provider_order:
+            adapter = self.adapters[pid]
+            if self.simulated_adapters and pid not in self.simulated_adapters:
+                # Simulation mode must never probe real CLIs; providers without a simulator stay offline.
+                out.append(
+                    self.store.update_provider(
+                        pid, state="offline", installed=False, authentication="unknown", last_checked_at=now
+                    )
+                )
+                continue
             if pid in self.simulated_adapters:
                 info = self.simulated_adapters[pid].health()
                 out.append(
@@ -80,7 +116,8 @@ class Coordinator:
             state = "unknown"
             if not info.get("installed"):
                 state = "offline"
-            elif auth == "signed_out":
+            elif auth in {"signed_out", "unsupported_auth_method"}:
+                # unsupported_auth_method: signed in with something other than the subscription login.
                 state = "auth_required"
             elif auth == "signed_in":
                 state = "available"
@@ -100,7 +137,9 @@ class Coordinator:
 
     def submit_master_prompt(self, project_id: str, prompt: str) -> list[dict[str, Any]]:
         """Deterministically decompose a master prompt into a validated DAG and persist it."""
-        planned = decompose_master_prompt(project_id, prompt)
+        planned = decompose_master_prompt(
+            project_id, prompt, eligible=self.eligible_provider_ids(), order=self.provider_order
+        )
         created: list[dict[str, Any]] = []
         for spec in planned:
             # Make IDs unique if similar prompt submitted twice.
@@ -143,13 +182,7 @@ class Coordinator:
         settings = self.store.get_settings()
         providers = self.store.list_providers()
         now = utc_now()
-        available_ids = {
-            p["id"]
-            for p in providers
-            if not p["paused"]
-            and p["state"] not in {"quota_exhausted", "auth_required", "permission_blocked", "offline"}
-            and (not p.get("cooldown_until") or p["cooldown_until"] <= now)
-        }
+        available_ids = {p["id"] for p in providers if is_provider_available(p, now)}
         all_tasks = self.store.list_tasks()
         outcomes: list[dict[str, Any]] = []
 
@@ -158,7 +191,9 @@ class Coordinator:
             if t["status"] != "planned" or t["provider"] in available_ids:
                 continue
             p_state = next((p["state"] for p in providers if p["id"] == t["provider"]), "unknown")
-            alt = select_provider(t["objective"], providers, mode=str(settings["routing_mode"]), now_iso=now)
+            alt = select_provider(
+                t["objective"], providers, mode=str(settings["routing_mode"]), now_iso=now, order=self.provider_order
+            )
             if alt and alt.provider != t["provider"]:
                 self.store.update_task(
                     t["id"],
@@ -254,6 +289,7 @@ class Coordinator:
                     updated_providers,
                     mode=str(settings["routing_mode"]),
                     now_iso=utc_now(),
+                    order=self.provider_order,
                 )
                 if alt and alt.provider != provider_id and new_retries <= int(task["max_retries"]):
                     self.store.release_or_finish_lease(tid, lease_id, new_status="planned")
@@ -502,7 +538,7 @@ class Coordinator:
         """Only measured DB metrics; unknown quotas remain 'unknown'."""
         tasks = self.store.list_tasks()
         providers = self.store.list_providers()
-        by_provider = {"codex": 0, "antigravity": 0}
+        by_provider = {pid: 0 for pid in self.provider_order}
         by_status: dict[str, int] = {}
         total_duration_ms = 0
         total_retries = 0

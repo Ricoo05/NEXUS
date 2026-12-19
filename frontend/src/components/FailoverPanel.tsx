@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { ArrowRightLeft, RefreshCw, ShieldAlert } from 'lucide-react';
 import { api } from '../api';
+import { PROVIDER_BORDER_TOP, PROVIDER_IDS, isProviderId, providerText } from '../providers';
 import type { FailoverOverview, ProviderId, TaskRecord } from '../types';
 
 interface Props {
@@ -13,7 +14,7 @@ interface Props {
 export function FailoverPanel({ overview, tasks, onRefresh, onNotify }: Props) {
   const [selectedHandoffId, setSelectedHandoffId] = useState<string | null>(null);
   const [transferTaskId, setTransferTaskId] = useState('');
-  const [transferTarget, setTransferTarget] = useState<ProviderId>('antigravity');
+  const [transferTarget, setTransferTarget] = useState<ProviderId>('claude');
   const [outageProvider, setOutageProvider] = useState<ProviderId>('codex');
   const [outageReason, setOutageReason] = useState('User-reported subscription quota exhaustion');
 
@@ -118,7 +119,7 @@ export function FailoverPanel({ overview, tasks, onRefresh, onNotify }: Props) {
       {/* Live Provider Intelligence Cards */}
       <div className="grid gap-4 md:grid-cols-2">
         {overview.providers.map((p) => {
-          const accent = p.id === 'codex' ? 'border-t-codex' : 'border-t-antigravity';
+          const accent = isProviderId(p.id) ? PROVIDER_BORDER_TOP[p.id] : 'border-t-zinc-600';
           return (
             <div key={p.id} className={`border border-surface-border border-t-2 ${accent} bg-surface-1 p-4`}>
               <div className="flex items-center justify-between">
@@ -168,7 +169,7 @@ export function FailoverPanel({ overview, tasks, onRefresh, onNotify }: Props) {
             {overview.roles.map((r) => (
               <div key={r.role} className="flex items-center justify-between border-b border-surface-border/50 pb-1 text-[11px]">
                 <span className="text-zinc-400">{r.role}</span>
-                <span className={r.provider === 'codex' ? 'text-codex' : r.provider === 'antigravity' ? 'text-antigravity' : 'text-amber-400'}>
+                <span className={providerText(r.provider)}>
                   {r.provider ?? 'unassigned'}
                 </span>
               </div>
@@ -187,8 +188,9 @@ export function FailoverPanel({ overview, tasks, onRefresh, onNotify }: Props) {
             ))}
           </select>
           <select value={transferTarget} onChange={(e) => setTransferTarget(e.target.value as ProviderId)} className="w-full rounded-sm border border-surface-border bg-surface-0 px-2 py-1.5">
-            <option value="antigravity">antigravity</option>
-            <option value="codex">codex</option>
+            {PROVIDER_IDS.map((pid) => (
+              <option key={pid} value={pid}>{pid}</option>
+            ))}
           </select>
           <button type="submit" disabled={!transferTaskId} className="w-full rounded-sm border border-antigravity/50 bg-antigravity/15 py-1.5 text-blue-300 hover:bg-antigravity/25 disabled:opacity-40">
             CREATE HANDOFF &amp; TRANSFER
@@ -200,8 +202,9 @@ export function FailoverPanel({ overview, tasks, onRefresh, onNotify }: Props) {
             <ShieldAlert className="h-3.5 w-3.5 text-amber-400" /> Record User-Reported Outage
           </div>
           <select value={outageProvider} onChange={(e) => setOutageProvider(e.target.value as ProviderId)} className="w-full rounded-sm border border-surface-border bg-surface-0 px-2 py-1.5">
-            <option value="codex">codex</option>
-            <option value="antigravity">antigravity</option>
+            {PROVIDER_IDS.map((pid) => (
+              <option key={pid} value={pid}>{pid}</option>
+            ))}
           </select>
           <input value={outageReason} onChange={(e) => setOutageReason(e.target.value)} className="w-full rounded-sm border border-surface-border bg-surface-0 px-2 py-1.5" />
           <button type="submit" className="w-full rounded-sm border border-amber-500/50 bg-amber-500/10 py-1.5 text-amber-300 hover:bg-amber-500/20">

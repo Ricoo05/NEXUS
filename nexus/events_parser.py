@@ -1,4 +1,5 @@
-"""Normalized streaming event parsers for Codex CLI (--json) and Antigravity CLI (--output-format stream-json).
+"""Normalized streaming event parsers for Claude Code (-p --output-format stream-json), Codex CLI (--json)
+and Antigravity CLI (--output-format stream-json).
 
 Handles malformed lines safely, redacts secrets, extracts session continuation IDs and
 observable error/quota classifications, and NEVER fabricates hidden chain-of-thought
@@ -7,10 +8,11 @@ reasoning or token-to-subscription-credit conversions.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import json
 from typing import Any
 
-from .adapters import classify_cli_error
+from .adapters import classify_claude_error, classify_cli_error
 from .redaction import redact_text
 
 
@@ -173,8 +175,107 @@ def parse_antigravity_stream_line(line: str) -> ParsedEvent | None:
     )
 
 
+def _epoch_to_iso(value: Any) -> str | None:
+    """Convert a plausible epoch-seconds reset time reported by the CLI to ISO-8601 (no guessing)."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not 1_000_000_000 <= float(value) <= 100_000_000_000:
+        return None
+    return datetime.fromtimestamp(float(value), tz=timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def parse_claude_stream_line(line: str) -> ParsedEvent | None:
+    """Parse a single NDJSON line emitted by `claude -p --output-format stream-json`.
+
+    Private thinking blocks and tool-result echoes are dropped; cost/usage figures reported by the CLI
+    are NOT converted into quota or billing claims (both stay `unknown`).
+    """
+    raw = line.strip()
+    if not raw:
+        return None
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError:
+        return ParsedEvent(provider="claude", event_type="raw", message=redact_text(raw)[:500])
+    if not isinstance(payload, dict):
+        return ParsedEvent(provider="claude", event_type="raw", message=redact_text(str(payload))[:500])
+
+    etype = str(payload.get("type") or "raw")
+    sid = payload.get("session_id")
+    session_str = str(sid) if isinstance(sid, str) and sid else None
+
+    if etype == "system":
+        if payload.get("subtype") == "init":
+            return ParsedEvent(
+                provider="claude",
+                event_type="session",
+                message=f"Claude session started ({session_str or 'unknown'})",
+                session_id=session_str,
+            )
+        return None
+    if etype == "rate_limit_event":
+        info = payload.get("rate_limit_info")
+        info = info if isinstance(info, dict) else {}
+        if str(info.get("status", "")).casefold() in {"rejected", "blocked", "exceeded", "limit_reached"}:
+            reset = _epoch_to_iso(info.get("resetsAt")) or _extract_reset_at(info)
+            return ParsedEvent(
+                provider="claude",
+                event_type="error",
+                severity="error",
+                message="Claude rate limit reached",
+                session_id=session_str,
+                error_class="rate_limited",
+                reset_at=reset,
+            )
+        return None
+    if etype == "assistant":
+        message = payload.get("message")
+        blocks = message.get("content") if isinstance(message, dict) else None
+        if isinstance(blocks, list):
+            for block in blocks:
+                if isinstance(block, dict) and block.get("type") == "tool_use":
+                    name = redact_text(str(block.get("name") or "tool"))[:100]
+                    return ParsedEvent(
+                        provider="claude", event_type="tool_call", message=f"tool_use: {name}", session_id=session_str
+                    )
+            texts = [b.get("text", "") for b in blocks if isinstance(b, dict) and b.get("type") == "text"]
+            text = " ".join(t for t in texts if isinstance(t, str) and t).strip()
+            if text:
+                return ParsedEvent(provider="claude", event_type="message", message=redact_text(text)[:300], session_id=session_str)
+        return None  # thinking / empty blocks are never surfaced
+    if etype == "result":
+        subtype = str(payload.get("subtype") or "")
+        failed = bool(payload.get("is_error")) or subtype.startswith("error")
+        if failed:
+            msg = redact_text(str(payload.get("result") or payload.get("error") or subtype or "execution failed"))[:500]
+            return ParsedEvent(
+                provider="claude",
+                event_type="error",
+                severity="error",
+                message=msg,
+                session_id=session_str,
+                error_class=classify_claude_error(1, f"{subtype} {msg}"),
+                reset_at=_extract_reset_at(payload),
+            )
+        return ParsedEvent(
+            provider="claude",
+            event_type="completion",
+            message="Claude turn completed",
+            session_id=session_str,
+            metadata={"quota": "unknown", "billing": "unknown"},
+        )
+    return None
+
+
 def parse_provider_stream(provider: str, text: str) -> list[ParsedEvent]:
-    parser = parse_codex_jsonl_line if provider == "codex" else parse_antigravity_stream_line
+    parsers = {
+        "claude": parse_claude_stream_line,
+        "codex": parse_codex_jsonl_line,
+        "antigravity": parse_antigravity_stream_line,
+    }
+    if provider not in parsers:
+        raise ValueError(f"unknown provider: {provider}")
+    parser = parsers[provider]
     events: list[ParsedEvent] = []
     for line in text.splitlines():
         ev = parser(line)

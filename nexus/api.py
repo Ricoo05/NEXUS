@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field
 from .coordinator import Coordinator
 from .isolation import verify_appcontainer_boundary
 from .planning import normalized_path
-from .router import ROUTING_MODES
+from .router import ROUTING_MODES, parse_provider_order
 from .store import VALID_PROVIDERS, utc_now
 from .worktrees import inspect_repository
 
@@ -104,6 +104,7 @@ class SettingsUpdate(BaseModel):
     deadline_seconds: int | None = Field(default=None, ge=30, le=7200)
     review_policy: str | None = None
     paid_api_fallback: bool | None = None
+    provider_order: list[str] | None = None
 
 
 class ManualTransferRequest(BaseModel):
@@ -122,8 +123,13 @@ class OutageReportRequest(BaseModel):
     quota_remaining_pct: float | None = Field(default=None, ge=0, le=100)
 
 
-def create_app(database: Path, *, local_tools: Path | None = None) -> FastAPI:
-    coordinator = Coordinator(database, local_tools=local_tools)
+def create_app(
+    database: Path,
+    *,
+    local_tools: Path | None = None,
+    provider_order: str | tuple[str, ...] | None = None,
+) -> FastAPI:
+    coordinator = Coordinator(database, local_tools=local_tools, provider_order=provider_order)
     failover = coordinator.failover
     app = FastAPI(title="NEXUS", version="0.3.0")
     app.add_middleware(
@@ -399,13 +405,23 @@ def create_app(database: Path, *, local_tools: Path | None = None) -> FastAPI:
 
     @app.get("/api/v1/settings")
     def get_settings() -> dict[str, Any]:
-        return {"schema_version": 1, "settings": coordinator.store.get_settings(), "routing_modes": sorted(ROUTING_MODES)}
+        return {
+            "schema_version": 1,
+            "settings": coordinator.store.get_settings(),
+            "routing_modes": sorted(ROUTING_MODES),
+            "effective_provider_order": list(coordinator.provider_order),
+        }
 
     @app.put("/api/v1/settings")
     def put_settings(body: SettingsUpdate) -> dict[str, Any]:
         updates = {k: v for k, v in body.model_dump().items() if v is not None}
         if "routing_mode" in updates and updates["routing_mode"] not in ROUTING_MODES:
             raise HTTPException(status_code=400, detail="invalid routing_mode")
+        if "provider_order" in updates:
+            try:
+                updates["provider_order"] = list(parse_provider_order(updates["provider_order"]))
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
         if updates.get("paid_api_fallback") is True:
             # Paid API fallback requires an explicit approval request — never silently enabled!
             apr = coordinator.store.add_approval("enable_paid_api_fallback", "settings", "Paid API fallback requested", "operator")
@@ -514,7 +530,7 @@ def create_app(database: Path, *, local_tools: Path | None = None) -> FastAPI:
     def recover_provider(provider_id: str, force: bool = Query(default=False)) -> dict[str, Any]:
         if provider_id not in VALID_PROVIDERS:
             raise HTTPException(status_code=404, detail="unknown provider")
-        info = coordinator.codex_adapter.health() if provider_id == "codex" else coordinator.antigravity_adapter.health()
+        info = coordinator.adapters[provider_id].health()
         healthy = bool(info.get("installed")) and info.get("authentication") == "signed_in"
         return failover.attempt_recovery(provider_id, healthy=healthy, force=force)
 

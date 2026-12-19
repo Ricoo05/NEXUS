@@ -18,9 +18,8 @@ from .failover import FailoverController
 def run_benchmark(prompt_count: int = 20) -> dict[str, object]:
     with tempfile.TemporaryDirectory(prefix="nexus-bench-") as tmp:
         db = Path(tmp) / "bench.sqlite3"
-        codex = SimulatedAdapter("codex", mode="success")
-        agy = SimulatedAdapter("antigravity", mode="success")
-        coord = Coordinator(db, simulated_adapters={"codex": codex, "antigravity": agy})
+        simulated = {pid: SimulatedAdapter(pid, mode="success") for pid in ("claude", "antigravity", "codex")}
+        coord = Coordinator(db, simulated_adapters=simulated)
         coord.refresh_providers()
 
         t0 = time.perf_counter()

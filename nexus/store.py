@@ -11,7 +11,7 @@ from typing import Any
 
 from .redaction import redact_text
 
-VALID_PROVIDERS = {"codex", "antigravity"}
+VALID_PROVIDERS = {"claude", "codex", "antigravity"}
 VALID_TASK_STATUSES = {"planned", "ready", "leased", "running", "review", "done", "blocked", "cancelled"}
 VALID_PROVIDER_STATES = {
     "unknown",
@@ -33,8 +33,19 @@ DYNAMIC_ROLES = (
     "backend_specialist",
     "testing_specialist",
 )
+# Role -> ordered provider preference (first eligible wins). Claude leads and independently reviews.
+ROLE_PREFERENCES: dict[str, tuple[str, ...]] = {
+    "lead_engineering_agent": ("claude", "codex", "antigravity"),
+    "implementation_worker": ("codex", "claude", "antigravity"),
+    "backend_specialist": ("codex", "claude", "antigravity"),
+    "integration_worker": ("codex", "claude", "antigravity"),
+    "frontend_specialist": ("antigravity", "claude", "codex"),
+    "independent_reviewer": ("claude", "antigravity", "codex"),
+    "testing_specialist": ("antigravity", "claude", "codex"),
+}
 DEFAULT_SETTINGS: dict[str, Any] = {
     "routing_mode": "autonomous",
+    "provider_order": ["claude", "antigravity", "codex"],
     "auto_failover": True,
     "quota_warning_pct": 20,
     "quota_critical_pct": 10,
@@ -140,6 +151,7 @@ class Store:
             for pid, caps in (
                 ("codex", json.dumps(["architecture", "backend", "security", "algorithms", "integration", "review", "testing"])),
                 ("antigravity", json.dumps(["frontend", "ui_ux", "browser_verification", "documentation", "backend", "architecture", "review", "testing"])),
+                ("claude", json.dumps(["architecture", "backend", "security", "refactoring", "integration", "review", "testing", "documentation"])),
             ):
                 db.execute("INSERT OR IGNORE INTO providers (id, capabilities_json) VALUES (?, ?)", (pid, caps))
                 db.execute("UPDATE providers SET capabilities_json = ? WHERE id = ? AND capabilities_json = '[]'", (caps, pid))
@@ -187,14 +199,8 @@ class Store:
                 )"""
             )
             role_now = utc_now()
-            initial_roles = (
-                ("lead_engineering_agent", "codex", "default initial assignment"),
-                ("implementation_worker", "codex", "default initial assignment"),
-                ("backend_specialist", "codex", "default initial assignment"),
-                ("integration_worker", "codex", "default initial assignment"),
-                ("frontend_specialist", "antigravity", "default initial assignment"),
-                ("independent_reviewer", "antigravity", "default initial assignment"),
-                ("testing_specialist", "antigravity", "default initial assignment"),
+            initial_roles = tuple(
+                (rname, prefs[0], "default initial assignment") for rname, prefs in ROLE_PREFERENCES.items()
             )
             for rname, rprov, rreason in initial_roles:
                 db.execute(

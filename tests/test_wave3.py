@@ -139,7 +139,7 @@ class Wave3CoordinatorTests(unittest.TestCase):
                 self.assertEqual(snap["schema_version"], 1)
                 self.assertFalse(snap["paid_api_fallback"])
                 self.assertEqual(len(snap["tasks"]), 3)
-                self.assertEqual(len(snap["providers"]), 2)
+                self.assertEqual(len(snap["providers"]), 3)
                 self.assertEqual(snap["providers"][0]["quota"], "unknown")
             finally:
                 server.should_exit = True

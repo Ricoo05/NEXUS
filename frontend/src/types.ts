@@ -1,4 +1,4 @@
-export type ProviderId = 'codex' | 'antigravity';
+export type ProviderId = 'claude' | 'codex' | 'antigravity';
 
 export interface ProviderStatus {
   id: ProviderId;

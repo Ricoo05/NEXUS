@@ -18,6 +18,7 @@ import {
   SlidersHorizontal,
 } from 'lucide-react';
 import { api } from './api';
+import { PROVIDER_AUTH_COMMAND, PROVIDER_BORDER_TOP, PROVIDER_IDS, isProviderId, nextProvider, providerText } from './providers';
 import { FailoverPanel } from './components/FailoverPanel';
 import { TaskGraphView } from './components/TaskGraphView';
 import type {
@@ -97,7 +98,7 @@ export function App() {
   const [memForm, setMemForm] = useState({ category: 'decision', title: '', content: '' });
   const [revForm, setRevForm] = useState({
     task_id: '',
-    reviewing_provider: 'antigravity' as ProviderId,
+    reviewing_provider: 'claude' as ProviderId,
     severity: 'medium',
     location: '',
     evidence: '',
@@ -418,7 +419,7 @@ export function App() {
                   <textarea
                     value={promptText}
                     onChange={(e) => setPromptText(e.target.value)}
-                    placeholder="Describe the project feature or task to decompose into parallel Codex + Antigravity slices..."
+                    placeholder="Describe the project feature or task to decompose into parallel Claude + Codex + Antigravity slices..."
                     rows={4}
                     className="w-full rounded-sm border border-surface-border bg-surface-0 p-2.5 font-mono text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-zinc-500 focus:outline-none"
                   />
@@ -489,7 +490,7 @@ export function App() {
               </div>
               <div className="grid gap-4 md:grid-cols-2">
                 {(status?.providers ?? []).map((p) => {
-                  const accent = p.id === 'codex' ? 'border-t-codex' : 'border-t-antigravity';
+                  const accent = isProviderId(p.id) ? PROVIDER_BORDER_TOP[p.id] : 'border-t-zinc-600';
                   return (
                     <div key={p.id} className={`border border-surface-border border-t-2 ${accent} bg-surface-1 p-4`}>
                       <div className="flex items-center justify-between">
@@ -522,7 +523,7 @@ export function App() {
                       </dl>
                       <div className="mt-3 border-t border-surface-border pt-2 font-mono text-[10px] text-zinc-500">
                         Isolated auth command:{' '}
-                        <code>{p.id === 'codex' ? 'codex login --device-auth' : 'agy.exe login --no-browser'}</code>
+                        <code>{isProviderId(p.id) ? PROVIDER_AUTH_COMMAND[p.id] : 'n/a'}</code>
                       </div>
                     </div>
                   );
@@ -554,7 +555,7 @@ export function App() {
                     <div className="font-bold text-zinc-100">{selectedTask.id}</div>
                     <div className="text-zinc-400">{selectedTask.objective}</div>
                     <div>Status: <span className="text-zinc-100">{selectedTask.status}</span></div>
-                    <div>Provider: <span className={selectedTask.provider === 'codex' ? 'text-codex' : 'text-antigravity'}>{selectedTask.provider}</span></div>
+                    <div>Provider: <span className={providerText(selectedTask.provider)}>{selectedTask.provider}</span></div>
                     <div>Allowed paths: <span className="text-zinc-300">{selectedTask.allowed_paths.join(', ') || 'none'}</span></div>
                     <div>Deps: <span className="text-zinc-300">{selectedTask.dependencies.join(', ') || 'none'}</span></div>
                     <div>Routing: <span className="text-zinc-400">{selectedTask.routing_reason || 'n/a'}</span></div>
@@ -565,7 +566,7 @@ export function App() {
                           void api
                             .reassignTask(
                               selectedTask.id,
-                              selectedTask.provider === 'codex' ? 'antigravity' : 'codex',
+                              nextProvider(selectedTask.provider),
                               'manual reassignment from Task Graph'
                             )
                             .then((t) => {
@@ -601,8 +602,9 @@ export function App() {
               <div className="flex flex-wrap items-center gap-2 font-mono text-xs">
                 <select value={evProviderFilter} onChange={(e) => setEvProviderFilter(e.target.value)} className="rounded-sm border border-surface-border bg-surface-1 px-2 py-1">
                   <option value="all">All providers</option>
-                  <option value="codex">codex</option>
-                  <option value="antigravity">antigravity</option>
+                  {PROVIDER_IDS.map((pid) => (
+                    <option key={pid} value={pid}>{pid}</option>
+                  ))}
                 </select>
                 <select value={evSeverityFilter} onChange={(e) => setEvSeverityFilter(e.target.value)} className="rounded-sm border border-surface-border bg-surface-1 px-2 py-1">
                   <option value="all">All severities</option>
@@ -719,7 +721,7 @@ export function App() {
                 onSubmit={(e) => {
                   e.preventDefault();
                   void api.createReview(revForm).then(() => {
-                    setRevForm({ task_id: '', reviewing_provider: 'antigravity', severity: 'medium', location: '', evidence: '', remediation: '' });
+                    setRevForm({ task_id: '', reviewing_provider: 'claude', severity: 'medium', location: '', evidence: '', remediation: '' });
                     return refreshCore();
                   }).catch((err) => notify('error', err instanceof Error ? err.message : String(err)));
                 }}

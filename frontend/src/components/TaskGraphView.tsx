@@ -9,6 +9,7 @@ import {
   type Node,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
+import { providerHex } from '../providers';
 import type { TaskRecord } from '../types';
 
 interface Props {
@@ -52,7 +53,7 @@ export function TaskGraphView({ tasks, selectedId, onSelect }: Props) {
       const col = computeDepth(t.id);
       const row = rowCounter.get(col) ?? 0;
       rowCounter.set(col, row + 1);
-      const accent = t.provider === 'codex' ? '#10a37f' : '#4285f4';
+      const accent = providerHex(t.provider);
       const border = selectedId === t.id ? '#e4e4e7' : STATUS_BORDER[t.status] ?? '#334155';
       return {
         id: t.id,
@@ -130,7 +131,7 @@ export function TaskGraphView({ tasks, selectedId, onSelect }: Props) {
           nodeColor={(n) => {
             const t = tasks.find((item) => item.id === n.id);
             if (!t) return '#334155';
-            return t.provider === 'codex' ? '#10a37f' : '#4285f4';
+            return providerHex(t.provider);
           }}
           maskColor="rgba(11,13,16,0.75)"
         />

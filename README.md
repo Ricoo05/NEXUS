@@ -30,7 +30,20 @@ pnpm dev
 # Show exact official commands (no credentials read or copied)
 python -m nexus.auth_setup codex        # codex login --device-auth
 python -m nexus.auth_setup antigravity  # agy.exe login --no-browser
+python -m nexus.auth_setup claude       # claude auth login (subscription only)
+
+# Zero-token status checks inside each isolated AppContainer (exit 0 only when signed in)
+python -m nexus.auth_setup claude --check
+python -m nexus.auth_setup antigravity --check
+python -m nexus.auth_setup codex --check
 ```
+
+Failover order defaults to `claude -> antigravity -> codex`. Override it with the
+`NEXUS_PROVIDER_ORDER` environment variable (for example `codex,claude,antigravity`),
+`python -m nexus --provider-order ...`, or the `provider_order` setting
+(precedence: flag, env var, setting, default). `codex.exe` is discovered automatically,
+including versioned `%LOCALAPPDATA%\OpenAI\Codex\bin\<hash>\codex.exe` folders;
+`--executable` always wins.
 
 ## Verify Isolation Boundary (Zero Admin, Zero Docker, Zero WSL)
 

@@ -53,9 +53,10 @@ NEXUS never copies host `~/.codex` or `~/.gemini` credentials into isolated work
 ```powershell
 python -m nexus.auth_setup codex
 python -m nexus.auth_setup antigravity
+python -m nexus.auth_setup claude
 ```
 
-Follow the official `codex login --device-auth` or `agy.exe login --no-browser` prompts inside each isolated worker profile.
+Follow the official `codex login --device-auth`, `agy.exe login --no-browser` or `claude auth login` prompts inside each isolated worker profile (add `--launch`). Claude is only accepted when `claude auth status` reports `authMethod: "claude.ai"` (your subscription); API-key, Console, token-env and third-party logins are rejected and the provider is marked `auth_required`.
 
 ## 6. Known Limitations
 

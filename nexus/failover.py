@@ -1,7 +1,7 @@
 """Independent deterministic quota-aware failover, handoff, recovery, and dynamic role controller.
 
 Operates completely without AI inference calls — remains fully operational even when
-both Codex and Antigravity are unavailable. Never fabricates quota metrics, reset times,
+every provider (Claude, Antigravity, Codex) is unavailable. Never fabricates quota metrics, reset times,
 or hidden chain-of-thought reasoning.
 """
 from __future__ import annotations
@@ -11,8 +11,8 @@ import subprocess
 import threading
 from typing import Any
 
-from .router import compute_backoff_seconds, next_cooldown_iso, select_provider
-from .store import DYNAMIC_ROLES, Store, utc_now
+from .router import compute_backoff_seconds, next_cooldown_iso, resolve_provider_order, select_provider
+from .store import DYNAMIC_ROLES, ROLE_PREFERENCES, Store, utc_now
 
 UNAVAILABLE_STATES = frozenset({"quota_exhausted", "auth_required", "permission_blocked", "offline"})
 
@@ -68,14 +68,22 @@ def _safe_git_snapshot(worktree: str | None) -> tuple[list[str], str]:
 class FailoverController:
     """Deterministic bidirectional failover, checkpointing, dynamic roles, and recovery."""
 
-    def __init__(self, store: Store):
+    def __init__(self, store: Store, provider_order: str | tuple[str, ...] | None = None):
         self.store = store
+        self._explicit_order = provider_order
         self._lock = threading.RLock()
+
+    @property
+    def provider_order(self) -> tuple[str, ...]:
+        """Failover order: CLI flag > NEXUS_PROVIDER_ORDER env var > stored setting > claude,antigravity,codex."""
+        return resolve_provider_order(self._explicit_order, settings_value=self.store.get_settings().get("provider_order"))
 
     def is_provider_eligible(self, provider: dict[str, Any], now_iso: str | None = None) -> bool:
         ts = now_iso or utc_now()
         if provider.get("paused"):
             return False
+        if provider.get("installed") is False and provider.get("state", "unknown") == "unknown":
+            return False  # never verified (e.g. CLI not detected yet): must not receive work
         if provider.get("state") in UNAVAILABLE_STATES:
             return False
         cooldown = provider.get("cooldown_until")
@@ -93,7 +101,9 @@ class FailoverController:
 
     def eligible_providers(self, now_iso: str | None = None) -> list[dict[str, Any]]:
         ts = now_iso or utc_now()
-        return [p for p in self.store.list_providers() if self.is_provider_eligible(p, ts)]
+        order = {pid: i for i, pid in enumerate(self.provider_order)}
+        eligible = [p for p in self.store.list_providers() if self.is_provider_eligible(p, ts)]
+        return sorted(eligible, key=lambda p: order.get(p["id"], len(order)))
 
     def record_outage(
         self,
@@ -181,47 +191,43 @@ class FailoverController:
         }
 
     def reconcile_roles(self, *, reason: str = "availability change") -> list[dict[str, Any]]:
-        """Dynamically reassign roles so neither provider is a permanent single point of failure."""
+        """Dynamically reassign roles so no provider is a permanent single point of failure.
+
+        A role keeps its provider while that provider is eligible (running work is never disrupted);
+        otherwise it moves to the first eligible provider in the role's preference list, falling back
+        to the failover order. With nobody eligible, roles are paused (unassigned).
+        """
         eligible = self.eligible_providers()
+        eligible_ids = [p["id"] for p in eligible]
         changes: list[dict[str, Any]] = []
         current_roles = {r["role"]: r for r in self.store.list_roles()}
 
-        if not eligible:
+        if not eligible_ids:
             # Keep roles recorded as unassigned/waiting while preserving project state.
             for rname in DYNAMIC_ROLES:
                 if current_roles[rname]["provider"] is not None:
                     changes.append(self.store.set_role(rname, None, f"paused: no eligible provider ({reason})"))
             return changes
 
-        if len(eligible) == 1:
-            sole = eligible[0]["id"]
-            for rname in DYNAMIC_ROLES:
-                if current_roles[rname]["provider"] != sole:
-                    updated = self.store.set_role(rname, sole, f"failover to {sole}: {reason}")
-                    changes.append(updated)
-                    self.store.add_event(
-                        "role.reassigned",
-                        f"Role {rname} reassigned to {sole} ({reason})",
-                        severity="warning",
-                        provider=sole,
-                    )
-            return changes
-
-        # Both providers eligible -> restore default specialty split without disrupting running work.
-        preferred = {
-            "lead_engineering_agent": "codex",
-            "implementation_worker": "codex",
-            "backend_specialist": "codex",
-            "integration_worker": "codex",
-            "frontend_specialist": "antigravity",
-            "independent_reviewer": "antigravity",
-            "testing_specialist": "antigravity",
-        }
-        for rname, pref in preferred.items():
-            if current_roles[rname]["provider"] is None:
-                updated = self.store.set_role(rname, pref, f"restored after recovery: {reason}")
+        for rname in DYNAMIC_ROLES:
+            current = current_roles[rname]["provider"]
+            if current in eligible_ids:
+                continue
+            prefs = ROLE_PREFERENCES.get(rname, ())
+            target = next((p for p in prefs if p in eligible_ids), eligible_ids[0])
+            if current is None:
+                updated = self.store.set_role(rname, target, f"restored after recovery: {reason}")
                 changes.append(updated)
-                self.store.add_event("role.restored", f"Role {rname} restored to {pref}", provider=pref)
+                self.store.add_event("role.restored", f"Role {rname} restored to {target}", provider=target)
+            else:
+                updated = self.store.set_role(rname, target, f"failover to {target}: {reason}")
+                changes.append(updated)
+                self.store.add_event(
+                    "role.reassigned",
+                    f"Role {rname} reassigned to {target} ({reason})",
+                    severity="warning",
+                    provider=target,
+                )
         return changes
 
     def create_handoff_package(
@@ -373,14 +379,14 @@ class FailoverController:
             if task["status"] not in {"planned", "ready", "leased", "running"}:
                 continue
 
-            alt = select_provider(task["objective"], providers, mode=mode, now_iso=utc_now())
+            alt = select_provider(task["objective"], providers, mode=mode, now_iso=utc_now(), order=self.provider_order)
             if not alt or alt.provider == unavailable_provider:
-                # Both providers unavailable -> preserve state & pause safely!
+                # No other eligible provider -> preserve state & pause safely!
                 handoff = self.create_handoff_package(
                     task,
                     previous_provider=unavailable_provider,
                     new_provider=None,
-                    reason=f"both providers unavailable: {reason}",
+                    reason=f"no eligible provider: {reason}",
                     status="paused_no_provider",
                 )
                 self.store.update_task(

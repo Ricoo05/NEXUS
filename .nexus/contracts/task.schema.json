@@ -33,6 +33,7 @@
     },
     "provider": {
       "enum": [
+        "claude",
         "codex",
         "antigravity"
       ]
