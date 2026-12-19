@@ -456,9 +456,12 @@ class PluginBroker:
             if call is None:
                 raise PluginError("unknown_call", "unknown call")
             self._expire()
+            approval = next((a["status"] for a in self.store.list_approvals() if a["id"] == call.approval_id), "missing")
+            if call.state == "pending_approval" and approval == "denied":
+                call.state = "denied"
             return {"id": call.id, "tool": call.tool_id, "state": call.state, "approval_id": call.approval_id,
-                    "requested_by": call.requested_by, "args": redact_text(json.dumps(call.args, default=str))[:500],
-                    "result": call.result}
+                    "approval_status": approval, "requested_by": call.requested_by,
+                    "args": redact_text(json.dumps(call.args, default=str))[:500], "result": call.result}
 
     def calls(self) -> list[dict[str, Any]]:
         with self._lock:
