@@ -9,8 +9,9 @@ from typing import Any
 
 from .adapters import AntigravityAdapter, ClaudeAdapter, CodexAdapter, SimulatedAdapter
 from . import model_catalog
-from .council import CliRunner, Gate, InMemoryThreadStore, Launcher, Orchestrator, SimulatedRunner, ThreadStore
+from .council import CliRunner, Gate, LaunchSpec, Launcher, Orchestrator, SimulatedRunner, ThreadStore
 from .events_parser import parse_provider_stream
+from .execution_mode import ProviderExecutionMode, require_execution_mode
 from .failover import FailoverController
 from . import projects as projects_mod
 from .planning import Task as PlanTask, normalized_path, ready_candidates, scopes_overlap
@@ -22,7 +23,7 @@ from .router import (
     resolve_provider_order,
     select_provider,
 )
-from .store import VALID_PROVIDERS, Store, utc_now
+from .store import VALID_PROVIDERS, Store, StoreThreadStore, utc_now
 from .worker import build_completion_artifact, collect_worktree_changes, guard_real_dispatch, verify_scope_paths
 
 
@@ -56,11 +57,14 @@ class Coordinator:
         self.failover = FailoverController(self.store, provider_order)
         self._scan_lock = threading.Lock()
         projects_mod.ensure_declared_roots(self.store)
-        # Combined-intelligence engine. Real worker launch needs a launcher from the verified isolation layer;
-        # until one is installed (``install_launcher``) live runs are refused and only simulated runs work.
-        self.thread_store: ThreadStore = InMemoryThreadStore()
+        # Combined-intelligence engine backed by durable SQLite WAL ThreadStore (CONTRACT.md section 5).
+        # Real worker launch needs a launcher from the verified isolation layer (`install_launcher`);
+        # live runs fail closed unless `dispatch_ready` AND a launcher is installed.
+        self.profile_root = profile_root
+        self.thread_store: ThreadStore = StoreThreadStore(self.store)
         self.catalog = model_catalog.load_catalog()
         self.flag_support: dict[str, dict[str, bool]] = {}
+        self.isolation_preflight: dict[str, Any] | None = None
         self._launcher: Launcher | None = None
         self._orchestrator: Orchestrator | None = None
 
@@ -143,6 +147,67 @@ class Coordinator:
         """Hook for the isolation layer: a callable that runs an argv inside the verified task-scoped OS boundary."""
         self._launcher = launcher
         self._orchestrator = None
+
+    def make_appcontainer_launcher(self) -> Launcher:
+        """Return a Launcher that runs provider CLIs inside their hardened persistent Windows AppContainer.
+
+        Enforces `ProviderExecutionMode.LOCAL_CLI`, zero foreign ACEs, sanitized env (paid API keys stripped),
+        and Job Object process-tree cleanup. Never copies host credentials.
+        """
+        from .auth_setup import _prepare_profile_dir, default_profile_root
+        from .isolation import build_worker_env, persistent_appcontainer_profile, run_in_appcontainer
+
+        profile_root = self.profile_root or default_profile_root()
+
+        def _launch(spec: LaunchSpec, on_line: Any) -> int:
+            adapter = self.adapters.get(spec.provider)
+            if adapter is None:
+                raise ValueError(f"unknown provider: {spec.provider}")
+            require_execution_mode(adapter, ProviderExecutionMode.LOCAL_CLI)
+            with persistent_appcontainer_profile(f"nexus.auth.{spec.provider}") as (profile_name, ac_sid, sid_str):
+                profile_dir, foreign = _prepare_profile_dir(spec.provider, profile_root, sid_str)
+                if foreign:
+                    raise PermissionError(f"foreign AppContainer ACEs detected on {profile_dir}: {foreign}")
+                cwd = spec.cwd if (spec.cwd is not None and spec.cwd.is_dir() and spec.cwd.resolve().is_relative_to(profile_dir.resolve())) else profile_dir
+                env = build_worker_env(worker_home=profile_dir, allow_paid_api_env=False)
+                res = run_in_appcontainer(
+                    spec.argv,
+                    cwd,
+                    profile_name=profile_name,
+                    ac_sid=ac_sid,
+                    sid_str=sid_str,
+                    env=env,
+                    allow_paid_api_env=False,
+                    allow_internet=True,
+                    timeout_seconds=float(max(spec.timeout_seconds, 1)),
+                )
+            for line in res.stdout.splitlines():
+                on_line(line)
+            if res.exit_code != 0 and res.stderr:
+                for line in res.stderr.splitlines():
+                    on_line(line)
+            return 124 if res.timed_out else res.exit_code
+
+        return _launch
+
+    def enable_live_dispatch_if_verified(self) -> dict[str, Any]:
+        """Run the real AppContainer boundary self-test; unlock live dispatch ONLY when `ok` is True."""
+        from .isolation import verify_appcontainer_boundary
+
+        try:
+            report = verify_appcontainer_boundary(check_outbound=False)
+        except Exception as exc:  # noqa: BLE001 - fail closed on any isolation error
+            report = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        self.isolation_preflight = report
+        if report.get("ok") is True:
+            self.isolation_verified_for_auth = True
+            self.install_launcher(self.make_appcontainer_launcher())
+            self.store.audit("system", "isolation.preflight_pass", "dispatch", "AppContainer verified; live dispatch unlocked.")
+        else:
+            self.isolation_verified_for_auth = False
+            self.install_launcher(None)
+            self.store.audit("system", "isolation.preflight_fail", "dispatch", "Fail-closed: isolation boundary check did not pass.")
+        return report
 
     def probe_cli_flags(self) -> dict[str, dict[str, bool] | None]:
         """Zero-token: ``<cli> --help`` per provider, to learn which model/effort flags the installed CLI really has."""

@@ -104,7 +104,8 @@ class Wave4IsolationAndAuthTests(unittest.TestCase):
                 self.assertIsNone(data["gemini"])
                 self.assertEqual(data["codex_home"], str(home.resolve()))
                 self.assertEqual(data["userprofile"], str(home.resolve()))
-                self.assertEqual(data["marker"], "isolated-ok")
+                # Arbitrary host env vars are strictly dropped when worker_home is isolated.
+                self.assertIsNone(data["marker"])
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 

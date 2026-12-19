@@ -8,9 +8,10 @@ import shutil
 import subprocess
 from typing import Any, Mapping, Protocol
 
+from .execution_mode import ProviderExecutionMode
 from .isolation import build_worker_env
 from .model_catalog import build_model_args
-from .providers import discover, find_claude_executable
+from .providers import discover, find_claude_executable, find_codex_executable
 from .redaction import redact_text
 
 
@@ -78,11 +79,12 @@ class CodexAdapter:
     """Official OpenAI Codex CLI adapter (zero credential extraction, paid API env stripped)."""
 
     provider_id = "codex"
+    mode = ProviderExecutionMode.LOCAL_CLI
     simulated = False
     last_flag_warnings: list[str] = []
 
     def __init__(self, executable: str | None = None):
-        self.executable = executable or shutil.which("codex")
+        self.executable = executable or find_codex_executable()
 
     def health(self) -> dict[str, Any]:
         return discover("codex")
@@ -130,6 +132,7 @@ class AntigravityAdapter:
     """Official Google Antigravity CLI (`agy.exe`) adapter."""
 
     provider_id = "antigravity"
+    mode = ProviderExecutionMode.LOCAL_CLI
     simulated = False
     last_flag_warnings: list[str] = []
 
@@ -138,8 +141,14 @@ class AntigravityAdapter:
         if executable:
             self.executable = executable
         else:
-            candidate = (local_tools / "agy.exe") if local_tools is not None else None
-            self.executable = str(candidate) if candidate is not None and candidate.is_file() else shutil.which("agy")
+            from .auth_setup import _tool_directories
+            found = None
+            for directory in _tool_directories(local_tools):
+                candidate = directory / "agy.exe"
+                if candidate.is_file():
+                    found = str(candidate)
+                    break
+            self.executable = found or shutil.which("agy")
 
     def health(self) -> dict[str, Any]:
         return discover("antigravity", local_tools=self.local_tools)
@@ -254,6 +263,7 @@ class ClaudeAdapter:
     """
 
     provider_id = "claude"
+    mode = ProviderExecutionMode.LOCAL_CLI
     simulated = False
     last_flag_warnings: list[str] = []
 

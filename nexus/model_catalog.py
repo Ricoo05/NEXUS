@@ -20,11 +20,13 @@ import re
 import subprocess
 from typing import Any, Callable, Mapping
 
+from .execution_mode import ProviderExecutionMode
+
 SCHEMA_VERSION = 1
 PROVIDERS = ("claude", "antigravity", "codex")
 MODES = ("council", "parallel_split", "failover", "single")
 PRESET_NAMES = ("fast", "balanced", "max_intelligence", "custom")
-EXECUTION_MODES = ("local_cli", "byok_api")  # mirrors Codex's ProviderExecutionMode string enum
+EXECUTION_MODES = tuple(mode.value for mode in ProviderExecutionMode)
 
 # A free-text model id is only ever passed as ONE argv element, and must not look like a flag.
 MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}$")

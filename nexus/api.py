@@ -164,8 +164,12 @@ def create_app(
     local_tools: Path | None = None,
     provider_order: str | tuple[str, ...] | None = None,
     frontend_dist: Path | None = None,
+    auto_unlock_live: bool = False,
 ) -> FastAPI:
     coordinator = Coordinator(database, local_tools=local_tools, provider_order=provider_order)
+    if auto_unlock_live:
+        coordinator.probe_cli_flags()
+        coordinator.enable_live_dispatch_if_verified()
     failover = coordinator.failover
     app = FastAPI(title="NEXUS", version="0.3.0")
     app.add_middleware(
@@ -662,11 +666,16 @@ def create_app(
     @app.get("/api/v1/isolation/status")
     def isolation_status(run_probe: bool = Query(default=False)) -> dict[str, Any]:
         if not run_probe:
+            all_signed_in = bool(coordinator.auth_reports) and all(
+                r.get("authentication") == "signed_in" for r in coordinator.auth_reports.values()
+            )
             return {
                 "schema_version": 1,
                 "dispatch_ready": coordinator.dispatch_ready,
                 "dispatch_reason": coordinator.dispatch_reason,
-                "provider_auth_inside_container": "unverified",
+                "launcher_installed": coordinator._launcher is not None,
+                "preflight": coordinator.isolation_preflight,
+                "provider_auth_inside_container": "verified" if all_signed_in else "unverified",
                 "note": "Pass ?run_probe=true to execute the disposable non-admin Windows AppContainer self-test.",
             }
         return {"schema_version": 1, **verify_appcontainer_boundary(check_outbound=False)}

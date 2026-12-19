@@ -26,7 +26,14 @@ def main(argv: list[str] | None = None) -> None:
     order = tuple(parse_provider_order(args.provider_order)) if args.provider_order else None
     dist = Path(args.frontend_dist) if args.frontend_dist else None
     uvicorn.run(
-        create_app(default_database_path(), provider_order=order, frontend_dist=dist), host="127.0.0.1", port=args.port
+        create_app(
+            default_database_path(),
+            provider_order=order,
+            frontend_dist=dist,
+            auto_unlock_live=True,
+        ),
+        host="127.0.0.1",
+        port=args.port,
     )
 
 
