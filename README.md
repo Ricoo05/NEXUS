@@ -74,7 +74,7 @@ When a thread targets any indexed project (`@project`), NEXUS:
 
 ### Verified CLI Execution Flags (Windows AppContainer)
 - **Claude (`claude.exe`):** `--permission-mode dontAsk --permission-prompts none --disallowedTools Bash --allowedTools Read Glob Grep PowerShell --add-dir <project_root>` for read turns (`acceptEdits` + `Edit Write` for write turns). MSYS2 `bash.exe` crashes in AppContainer (`NtCreateDirectoryObject 0xC0000022`), so `PowerShell` is used instead while NTFS ACLs enforce read-only vs write.
-- **Antigravity (`agy.exe`):** `--no-server --sandbox --mode plan --dangerously-skip-permissions --add-dir <project_root>` for read turns (`accept-edits` for write turns). Verified real slugs: `gemini-helium-{low,medium,high,xhigh}` and `gemini-4-hydrogen-{low,medium,high,xhigh}` (`--effort` omitted when encoded in the slug).
+- **Antigravity (`agy.exe`):** `--no-server --sandbox --mode plan --add-dir <project_root>` for read turns (`accept-edits` for write turns); no permission-bypass flag is ever passed, so a tool the mode does not allow is denied rather than silently approved. Verified real slugs: `gemini-helium-{low,medium,high,xhigh}` and `gemini-4-hydrogen-{low,medium,high,xhigh}` (`--effort` omitted when encoded in the slug).
 - **Codex (`codex.exe`):** `--sandbox read-only --skip-git-repo-check` for read turns (`workspace-write` for write turns). Model slugs remain honestly marked `unverified` in `model_catalog.py` until live-tested.
 
 ## Architecture

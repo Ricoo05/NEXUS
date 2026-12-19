@@ -7,6 +7,7 @@ import re
 import tempfile
 import threading
 
+from .adapters import diagnostic_marker
 from .auth_setup import _prepare_profile_dir, default_profile_root, probe_isolated_auth
 from .council import extract_stream_text
 from .execution_mode import ProviderExecutionMode, require_execution_mode
@@ -75,9 +76,16 @@ def make_launcher(coordinator):
         argv, prompt = guarded_argv(provider, spec.argv)
         root = coordinator.profile_root or default_profile_root()
         received = False
+        markers: list[str] = []
 
         def output(line):
             nonlocal received
+            try:
+                marker = diagnostic_marker(provider, [line]) if line.lstrip().startswith("{") else None
+                if marker and marker not in markers:
+                    markers.append(marker)  # error events never reach a message; only their fixed class marker does, on failure
+            except (ValueError, TypeError, RecursionError):
+                pass
             try:
                 parsed = extract_stream_text(line)
                 if not parsed or parsed[1] != "text" or not parsed[2].strip() and parsed[0] != "delta":
@@ -103,6 +111,8 @@ def make_launcher(coordinator):
             report = probe_isolated_auth(provider, profile_root=root, executable=adapter.executable)
             if not verified_auth(report, provider):
                 raise PermissionError("provider sign-in could not be verified")
+            if spec.cancel_event and spec.cancel_event.is_set():  # the probe takes seconds; honour a cancel that arrived meanwhile
+                return 130
             with persistent_appcontainer_profile("nexus.auth." + provider) as (name, ac_sid, sid):
                 home, foreign = _prepare_profile_dir(provider, root, sid)
                 if foreign or sid != report.get("appcontainer_sid"):
@@ -121,11 +131,9 @@ def make_launcher(coordinator):
                 return 124
             if result.exit_code or not received:
                 # Keep provider diagnostics, tool payloads and reasoning out of messages.
-                diagnostic = result.stderr.casefold()
-                for marker in ("quota exceeded", "rate limit", "not logged in", "unauthorized"):
-                    if marker in diagnostic:
-                        on_line(marker)
-                        break
+                marker = (markers[0] if markers else None) or diagnostic_marker(provider, result.stderr.splitlines())
+                if marker:
+                    on_line(marker)
                 return result.exit_code or 1
             return 0
     return launch

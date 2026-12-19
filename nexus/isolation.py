@@ -877,6 +877,7 @@ def run_in_appcontainer(
         if cap_sid.value:
             kernel32.LocalFree(cap_sid)
         if io_dir is not None and failed_launch:
+            _scrub_prompt_file(io_dir)
             shutil.rmtree(io_dir, ignore_errors=True)
 
     if interactive:
@@ -894,6 +895,7 @@ def run_in_appcontainer(
         stderr_text = err_file.read_text(encoding="utf-8", errors="replace") if err_file and err_file.exists() else ""
     finally:
         if io_dir is not None:
+            _scrub_prompt_file(io_dir)
             shutil.rmtree(io_dir, ignore_errors=True)
 
     return IsolationResult(
@@ -904,6 +906,19 @@ def run_in_appcontainer(
         profile_name=profile_name,
         appcontainer_sid=sid_str,
     )
+
+
+def _scrub_prompt_file(io_dir: Path | None) -> None:
+    """Best effort: a prompt can be private (GATE practice, repository text). Empty the stdin file before the directory is
+    deleted, so a scanner or handle that makes `rmtree` fail cannot leave the prompt readable in the temp folder."""
+    if io_dir is None:
+        return
+    try:
+        target = io_dir / "stdin.txt"
+        if target.exists():
+            target.write_bytes(b"")
+    except OSError:
+        pass
 
 
 def _start_loopback_helper(addr: str, marker: Path, ipv6: bool = False):

@@ -26,6 +26,7 @@ from .adaptive import (
     AUTO_MODE, analyze_consensus, detect_topic_shift, build_synthesis_prompt, classify_task, pick_synthesizer, rank_chain, resolve_mode, tune_effort,
     DOMAIN_AFFINITY,
 )
+from .adapters import diagnostic_text
 from .model_catalog import CatalogError, MODES, PROVIDERS, _model_entry, build_model_args, load_catalog, provider_efforts, resolve_provider_configs
 from .redaction import redact_text
 
@@ -298,7 +299,7 @@ class CliRunner:
             return AgentOutcome(status="ok", text=redact_text(text or raw_joined[-4000:]), reasoning_summary=reasoning_text, duration_ms=duration, warnings=warnings)
         if code == 130:
             return AgentOutcome(status="failed", error_code="cancelled", text=redact_text(text or "Cancelled by operator."), duration_ms=duration, warnings=warnings)
-        error = adapter.classify_error(code, raw_joined)
+        error = adapter.classify_error(code, diagnostic_text(raw))  # provider diagnostics only, never model prose
         status = "quota" if error in {"quota_exhausted", "rate_limited"} else "timeout" if error == "timeout" else "failed"
         return AgentOutcome(status=status, error_code=error, text=redact_text(text), duration_ms=duration, warnings=warnings)
 

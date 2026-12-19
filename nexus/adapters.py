@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 from typing import Any, Mapping, Protocol
@@ -59,21 +60,120 @@ class ProviderAdapter(Protocol):
     def classify_error(self, returncode: int, output: str) -> str: ...
 
 
+_ERROR_EVENT_TYPES = frozenset({"error", "fatal", "turn.failed", "turn_failed", "stream_error", "api_error"})
+_DIAGNOSTIC_LIMIT = 4000
+
+
+def _event_message(obj: Mapping[str, Any]) -> str:
+    parts: list[str] = []
+    for key in ("error", "message", "result", "detail", "reason"):
+        value = obj.get(key)
+        if isinstance(value, str):
+            parts.append(value)
+        elif isinstance(value, Mapping):
+            parts.extend(str(value[k]) for k in ("message", "type", "code", "status") if isinstance(value.get(k), (str, int)))
+    for key in ("error_status", "status"):
+        if isinstance(obj.get(key), int) and obj[key] >= 400:
+            parts.append(f"http status {obj[key]}")
+    return " ".join(parts)
+
+
+def diagnostic_text(lines: Any) -> str:
+    """What the provider CLI itself reported as a failure, and nothing else.
+
+    Kept: plain (non-JSON) lines, which are stderr and CLI diagnostics, and structured error events (`type: error`,
+    `turn.failed`, `is_error: true`, API-retry events carrying an error). Dropped: every assistant, delta and result event that
+    is not an error, so a model that writes "HTTP 429 means rate limited" or "check the network" can never trigger a failover.
+    """
+    if isinstance(lines, str):
+        lines = lines.splitlines()
+    kept: list[str] = []
+    for raw in lines:
+        line = (raw or "").strip()
+        if not line:
+            continue
+        if not line.startswith("{"):
+            kept.append(line)
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            kept.append(line)
+            continue
+        if not isinstance(obj, dict):
+            continue
+        inner = obj.get("msg") if isinstance(obj.get("msg"), dict) else obj
+        etype = str(inner.get("type", obj.get("type", ""))).casefold()
+        is_error = obj.get("is_error") is True or inner.get("is_error") is True
+        if is_error or etype in _ERROR_EVENT_TYPES or "error" in inner or "error" in obj or str(obj.get("subtype", "")).casefold().startswith("error"):
+            message = _event_message(inner) or _event_message(obj)
+            if message:
+                kept.append(message)
+    return "\n".join(kept)[-_DIAGNOSTIC_LIMIT:]
+
+
+_RE_TIMEOUT = re.compile(r"\b(?:timed out|timeout expired|deadline exceeded|etimedout|request timeout|operation timed out)\b")
+_RE_QUOTA = re.compile(
+    r"insufficient_quota|exceeded your (?:current )?quota|quota (?:exceeded|exhausted|reached)|(?:usage|spend(?:ing)?) limit (?:reached|exceeded)"
+    r"|hit your (?:usage )?limit|(?:limit|quota) will reset|exhausted your capacity|credit balance is too low|out of credits|billing hard limit|resource_exhausted"
+)
+_RE_QUOTA_SHORT_WINDOW = re.compile(r"per (?:minute|second)|retry (?:in|after)|try again in")
+_RE_RATE = re.compile(r"rate[ _-]?limit(?:ed)?|too many requests|rate_limit_error|overloaded_error|\boverloaded\b|(?:status|http|code|error)\W{0,4}429\b|\b429\W{1,3}too many")
+_RE_AUTH = re.compile(
+    r"not logged in|not signed in|please (?:log|sign) ?in|run /login|claude auth login|codex login|agy(?:\.exe)? login|invalid api key"
+    r"|oauth token (?:has )?expired|authentication[_ ]error|\bunauthorized\b|invalid_grant|\b(?:auth(?:entication|orization)?|login|sign[- ]?in|credentials?)\s+(?:is\s+|are\s+|was\s+)?required\b"
+    r"|(?:status|http|code)\W{0,4}401\b"
+)
+_RE_PERMISSION = re.compile(r"permission denied|access is denied|\beacces\b|operation not permitted|sandbox[^.\n]{0,40}denied|denied by (?:the )?sandbox")
+_RE_NETWORK = re.compile(
+    r"connection (?:refused|reset|aborted)|\beconn(?:refused|reset|aborted)\b|\benotfound\b|getaddrinfo|dns (?:lookup|resolution|error)"
+    r"|network (?:is )?unreachable|network error|name resolution|tls handshake|ssl: "
+)
+
+
 def classify_cli_error(returncode: int, output: str) -> str:
+    """Classify a failed run from provider diagnostics (see `diagnostic_text`), never from model prose.
+
+    Pass `diagnostic_text(raw_lines)`. Unknown text stays `runtime_error`; a per-minute quota message is a rate limit.
+    """
     text = (output or "").casefold()
-    if returncode == 124 or "timed out" in text or "timeout" in text:
+    if returncode == 124 or _RE_TIMEOUT.search(text):
         return "timeout"
-    if "quota" in text or "insufficient_quota" in text or "exceeded your current quota" in text:
-        return "quota_exhausted"
-    if "rate limit" in text or "too many requests" in text or "429" in text:
+    if _RE_QUOTA.search(text):
+        return "rate_limited" if _RE_QUOTA_SHORT_WINDOW.search(text) and "will reset" not in text and "exhausted your capacity" not in text else "quota_exhausted"
+    if _RE_RATE.search(text):
         return "rate_limited"
-    if "not logged in" in text or "not signed in" in text or "unauthorized" in text or "auth" in text and "required" in text:
+    if _RE_AUTH.search(text):
         return "auth_required"
-    if "permission denied" in text or "access is denied" in text or "sandbox" in text and "denied" in text:
+    if _RE_PERMISSION.search(text):
         return "permission_blocked"
-    if "connection refused" in text or "connection reset" in text or "network" in text or "getaddrinfo" in text or "dns" in text:
+    if _RE_NETWORK.search(text):
         return "network_error"
     return "runtime_error"
+
+
+# Fixed, content-free lines that a launcher may forward instead of provider text (they classify back to the same class).
+CANONICAL_MARKERS = {
+    "quota_exhausted": "quota exceeded",
+    "rate_limited": "rate limit",
+    "auth_required": "not logged in",
+    "timeout": "timed out",
+    "network_error": "connection refused",
+    "permission_blocked": "permission denied",
+}
+
+
+def diagnostic_marker(provider: str, lines: Any) -> str | None:
+    """Classify provider diagnostics and return a canonical marker line, or None when there is nothing to report.
+
+    Lets a launcher keep error payloads, tool output and reasoning out of messages while still telling the orchestrator *why*
+    a run failed (quota, rate limit, sign-in), which drives failover and the provider cooldown.
+    """
+    text = diagnostic_text(lines)
+    if not text:
+        return None
+    error = (classify_claude_error if provider == "claude" else classify_cli_error)(1, text)
+    return CANONICAL_MARKERS.get(error)
 
 
 class CodexAdapter:
@@ -183,7 +283,6 @@ class AntigravityAdapter:
             "--sandbox",
             "--mode",
             agy_mode,
-            "--dangerously-skip-permissions",
             "--output-format",
             "stream-json",
             "--print-timeout",
@@ -230,37 +329,20 @@ class AntigravityAdapter:
         return classify_cli_error(returncode, output)
 
 
-_CLAUDE_QUOTA_MARKERS = (
-    "usage limit reached",
-    "hit your limit",
-    "limit reached",
-    "limit will reset",
-    "credit balance is too low",
-    "exceeded your current quota",
-    "insufficient_quota",
-    "quota",
-)
-_CLAUDE_AUTH_MARKERS = (
-    "not logged in",
-    "please run /login",
-    "run claude auth login",
-    "invalid api key",
-    "oauth token has expired",
-    "authentication_error",
-    "unauthorized",
-)
+_CLAUDE_QUOTA = re.compile(r"usage limit reached|hit your (?:usage )?limit|limit will reset|credit balance is too low|exceeded your current quota|insufficient_quota|claude ai usage limit")
+_CLAUDE_AUTH = re.compile(r"not logged in|please run /login|run claude auth login|invalid api key|oauth token has expired|authentication_error|\bunauthorized\b")
 
 
 def classify_claude_error(returncode: int, output: str) -> str:
     """Map real Claude Code failures to NEXUS error classes; unknown text stays `runtime_error`."""
     text = (output or "").casefold()
-    if returncode == 124 or "timed out" in text:
+    if returncode == 124 or _RE_TIMEOUT.search(text):
         return "timeout"
-    if any(marker in text for marker in _CLAUDE_QUOTA_MARKERS):
+    if _CLAUDE_QUOTA.search(text):
         return "quota_exhausted"
-    if "rate_limit_error" in text or "rate limit" in text or "too many requests" in text or "overloaded" in text:
+    if "rate_limit_error" in text or _RE_RATE.search(text):
         return "rate_limited"
-    if any(marker in text for marker in _CLAUDE_AUTH_MARKERS):
+    if _CLAUDE_AUTH.search(text):
         return "auth_required"
     return classify_cli_error(returncode, output)
 
