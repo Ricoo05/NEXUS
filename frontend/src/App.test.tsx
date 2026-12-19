@@ -534,4 +534,35 @@ describe('NEXUS V2 Codex-style Desktop UI', () => {
       expect(putSettings?.body?.fresh_chat_per_topic).toBe(false);
     });
   });
+
+  it('renders GFM Markdown tables cleanly without breaking inline pipe prose', async () => {
+    const { MarkdownView } = await import('./components/MarkdownView');
+    const md = [
+      'Comparison summary:',
+      '| Dimension | SQLite (WAL) | Postgres |',
+      '| :--- | :---: | ---: |',
+      '| **Concurrency** | `BEGIN IMMEDIATE` \\| queued | Multi-writer MVCC |',
+      '| Setup | Zero external daemon | Needs [server](https://example.com) |',
+      '',
+      'Inline prose with A | B stays a paragraph.',
+    ].join('\n');
+    const { container } = render(<MarkdownView content={md} />);
+    const table = container.querySelector('table');
+    expect(table).toBeTruthy();
+    const headers = Array.from(container.querySelectorAll('thead th')).map((el) => el.textContent);
+    expect(headers).toEqual(['Dimension', 'SQLite (WAL)', 'Postgres']);
+    const cells = Array.from(container.querySelectorAll('tbody td'));
+    expect(cells.map((el) => el.textContent)).toEqual([
+      'Concurrency',
+      'BEGIN IMMEDIATE | queued',
+      'Multi-writer MVCC',
+      'Setup',
+      'Zero external daemon',
+      'Needs server',
+    ]);
+    expect((container.querySelectorAll('thead th')[1] as HTMLElement).style.textAlign).toBe('center');
+    expect((container.querySelectorAll('thead th')[2] as HTMLElement).style.textAlign).toBe('right');
+    expect(container.querySelectorAll('p').length).toBe(2);
+    expect(screen.getByText('Inline prose with A | B stays a paragraph.')).toBeTruthy();
+  });
 });
