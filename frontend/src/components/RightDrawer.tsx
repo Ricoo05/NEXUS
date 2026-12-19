@@ -54,6 +54,8 @@ interface Props {
   streamMode: string;
   onGlobalControl: (action: 'pause' | 'resume' | 'estop') => Promise<void>;
   onNotify: (kind: 'info' | 'error', text: string) => void;
+  authRequired?: boolean;
+  onSignOut?: () => Promise<void>;
 }
 
 const TABS: Array<{ id: DrawerTab; label: string }> = [
@@ -423,16 +425,27 @@ export function RightDrawer(props: Props) {
             </div>
 
             <div className="space-y-2">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <span className="text-[11px] font-medium uppercase tracking-wider text-zinc-400">AppContainer Isolation</span>
-                <button
-                  type="button"
-                  disabled={checkingAuth}
-                  onClick={() => void handleAuthCheck()}
-                  className="inline-flex items-center gap-1 rounded border border-nx-line3 bg-nx-hi px-2 py-1 text-[11px] text-zinc-200 hover:bg-nx-hover disabled:opacity-50"
-                >
-                  <ShieldCheck className="h-3 w-3" /> {checkingAuth ? 'Checking…' : 'Run Check'}
-                </button>
+                <div className="flex items-center gap-1.5">
+                  {props.authRequired && props.onSignOut && (
+                    <button
+                      type="button"
+                      onClick={() => void props.onSignOut?.()}
+                      className="rounded border border-nx-line3 bg-nx-panel px-2 py-1 text-[11px] text-zinc-200 hover:bg-nx-hover"
+                    >
+                      Sign out
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={checkingAuth}
+                    onClick={() => void handleAuthCheck()}
+                    className="inline-flex items-center gap-1 rounded border border-nx-line3 bg-nx-hi px-2 py-1 text-[11px] text-zinc-200 hover:bg-nx-hover disabled:opacity-50"
+                  >
+                    <ShieldCheck className="h-3 w-3" /> {checkingAuth ? 'Checking…' : 'Run Check'}
+                  </button>
+                </div>
               </div>
               {PROVIDER_IDS.map((pid) => {
                 const p = providers.find((x) => x.id === pid) ?? {

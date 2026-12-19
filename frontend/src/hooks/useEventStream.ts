@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import { API_BASE, api } from '../api';
+import { API_BASE, api, getAuthHeaders } from '../api';
+import { authFetch } from '../auth';
 import type { NexusEvent } from '../types';
 
 export type StreamMode = 'connecting' | 'sse' | 'polling' | 'offline';
@@ -12,14 +13,18 @@ const POLL_MS = 3000;
  */
 export function useEventStream(
   onEvents: (updater: (prev: NexusEvent[]) => NexusEvent[]) => void,
-  maxEvents: number
+  maxEvents: number,
+  enabled = true,
+  authEpoch = 0
 ): StreamMode {
   const [mode, setMode] = useState<StreamMode>('connecting');
   const lastId = useRef(0);
 
   useEffect(() => {
+    if (!enabled) return;
     let es: EventSource | null = null;
     let timer: number | undefined;
+    let ac: AbortController | null = null;
     let disposed = false;
 
     const merge = (incoming: NexusEvent[]) => {
@@ -49,9 +54,7 @@ export function useEventStream(
       timer = window.setInterval(() => void tick(), POLL_MS);
     };
 
-    if (typeof EventSource === 'undefined') {
-      startPolling();
-    } else {
+    const startEventSource = () => {
       es = new EventSource(`${API_BASE}/api/v1/events/stream`);
       es.onopen = () => {
         if (timer !== undefined) {
@@ -68,13 +71,70 @@ export function useEventStream(
           // ignore malformed event payload
         }
       });
+    };
+
+    const startFetchSse = async () => {
+      ac = new AbortController();
+      try {
+        const res = await authFetch('/api/v1/events/stream', {
+          headers: { Accept: 'text/event-stream' },
+          signal: ac.signal,
+        });
+        if (!res.ok || !res.body) {
+          startPolling();
+          return;
+        }
+        setMode('sse');
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        while (!disposed) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const frames = buffer.split(/\r?\n\r?\n/);
+          buffer = frames.pop() ?? '';
+          for (const frame of frames) {
+            const dataLines = frame
+              .split(/\r?\n/)
+              .filter((line) => line.startsWith('data:'))
+              .map((line) => line.slice(5).trim());
+            if (!dataLines.length) continue;
+            try {
+              merge([JSON.parse(dataLines.join('\n')) as NexusEvent]);
+            } catch {
+              // ignore malformed event payload
+            }
+          }
+        }
+      } catch {
+        if (!disposed) startPolling();
+      }
+    };
+
+    if (!API_BASE) {
+      if (typeof EventSource === 'undefined') startPolling();
+      else startEventSource();
+    } else {
+      void getAuthHeaders().then((hdrs) => {
+        if (disposed) return;
+        if (hdrs.Authorization || hdrs.authorization) {
+          void startFetchSse();
+        } else if (typeof EventSource === 'undefined') {
+          startPolling();
+        } else {
+          startEventSource();
+        }
+      });
     }
+
     return () => {
       disposed = true;
       es?.close();
+      ac?.abort();
       if (timer !== undefined) window.clearInterval(timer);
     };
-  }, [onEvents, maxEvents]);
+  }, [onEvents, maxEvents, enabled, authEpoch]);
 
   return mode;
 }

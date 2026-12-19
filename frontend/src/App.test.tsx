@@ -1,6 +1,7 @@
-import { fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App';
+import { authFetch, setAuthHeadersProvider } from './auth';
 
 class MockEventSource {
   onopen: (() => void) | null = null;
@@ -487,52 +488,102 @@ describe('NEXUS V2 Codex-style Desktop UI', () => {
     );
 
     render(<App />);
-    // Stored message with message.topic shows chip + Move to new thread action
+    // Wait for initial mount fetches (threads, settings, status, exam catalog) to settle cleanly
     expect(await screen.findByText('New topic - fresh context')).toBeTruthy();
+    await vi.waitFor(() => {
+      expect(calls.some((c) => c.url.endsWith('/api/v1/settings'))).toBe(true);
+      expect(calls.some((c) => c.url.includes('/api/exams/catalog'))).toBe(true);
+    });
     expect(screen.getByRole('button', { name: 'Move to new thread' })).toBeTruthy();
 
     const box = screen.getByPlaceholderText(/Ask Claude, Antigravity, and Codex/i) as HTMLTextAreaElement;
 
     // Case 1: follow-up (shift=false) -> no hint
     topicShiftReturn = false;
-    fireEvent.change(box, { target: { value: 'Tell me more about that SQLite checkpoint behavior' } });
-    await vi.waitFor(
-      () => expect(calls.some((c) => c.url.includes('/topic-check'))).toBe(true),
-      { timeout: 2000 }
-    );
+    await act(async () => {
+      fireEvent.change(box, { target: { value: 'Tell me more about that SQLite checkpoint behavior' } });
+      await new Promise((r) => setTimeout(r, 450));
+    });
+    expect(calls.some((c) => c.url.includes('/topic-check'))).toBe(true);
     expect(screen.queryByText(/New topic - start a fresh thread\?/i)).toBeNull();
 
     // Case 2: new topic (shift=true) -> hint appears, Keep here -> keep_context: true sent
     topicShiftReturn = true;
-    fireEvent.change(box, { target: { value: 'Build a Kubernetes HPA manifest targeting CPU load' } });
-    expect(await screen.findByText(/New topic - start a fresh thread\?/i, {}, { timeout: 2000 })).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: 'Keep here' }));
+    await act(async () => {
+      fireEvent.change(box, { target: { value: 'Build a Kubernetes HPA manifest targeting CPU load' } });
+      await new Promise((r) => setTimeout(r, 450));
+    });
+    expect(screen.getByText(/New topic - start a fresh thread\?/i)).toBeTruthy();
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Keep here' }));
+    });
     expect(screen.queryByText(/New topic - start a fresh thread\?/i)).toBeNull();
 
-    fireEvent.click(screen.getByRole('button', { name: 'Send prompt' }));
-    await vi.waitFor(() => {
-      const postMsg = calls.find((c) => c.url.endsWith('/api/threads/thr_existing/messages') && c.method === 'POST');
-      expect(postMsg?.body?.keep_context).toBe(true);
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Send prompt' }));
+      await new Promise((r) => setTimeout(r, 30));
     });
+    const postMsg = calls.find((c) => c.url.endsWith('/api/threads/thr_existing/messages') && c.method === 'POST');
+    expect(postMsg?.body?.keep_context).toBe(true);
+    expect(screen.getByText('Kept in thread answer.')).toBeTruthy();
 
     // Case 3: New thread button creates a thread in same project and moves typed prompt there
-    fireEvent.change(box, { target: { value: 'Design a Stripe billing webhook retry queue handler' } });
-    expect(await screen.findByText(/New topic - start a fresh thread\?/i, {}, { timeout: 2000 })).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: 'New thread' }));
-    await vi.waitFor(() => {
-      const createCall = calls.find((c) => c.url.endsWith('/api/threads') && c.method === 'POST');
-      expect(createCall?.body?.project_id).toBe('nexus');
+    await act(async () => {
+      fireEvent.change(box, { target: { value: 'Design a Stripe billing webhook retry queue handler' } });
+      await new Promise((r) => setTimeout(r, 450));
     });
+    expect(screen.getByText(/New topic - start a fresh thread\?/i)).toBeTruthy();
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'New thread' }));
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    const createCall = calls.find((c) => c.url.endsWith('/api/threads') && c.method === 'POST');
+    expect(createCall?.body?.project_id).toBe('nexus');
     expect(box.value).toBe('Design a Stripe billing webhook retry queue handler');
 
     // Case 4: Settings toggle calls PUT /api/v1/settings with fresh_chat_per_topic: false
-    fireEvent.click(screen.getByRole('button', { name: /Open system and failover status/i }));
-    const toggle = await screen.findByRole('switch', { name: 'Fresh chat per topic' });
-    fireEvent.click(toggle);
-    await vi.waitFor(() => {
-      const putSettings = calls.find((c) => c.url.endsWith('/api/v1/settings') && c.method === 'PUT');
-      expect(putSettings?.body?.fresh_chat_per_topic).toBe(false);
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: /Open system and failover status/i }));
     });
+    const toggle = screen.getByRole('switch', { name: 'Fresh chat per topic' });
+    await act(async () => {
+      fireEvent.click(toggle);
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    const putSettings = calls.find((c) => c.url.endsWith('/api/v1/settings') && c.method === 'PUT');
+    expect(putSettings?.body?.fresh_chat_per_topic).toBe(false);
+  });
+
+  it('clearly displays all three providers contributing to one unified intelligence', async () => {
+    const { ThreadCanvas } = await import('./components/ThreadCanvas');
+    const { DEFAULT_MODELS } = await import('./models');
+    render(
+      <ThreadCanvas
+        messages={[
+          {
+            id: 'msg_unified_3',
+            role: 'assistant',
+            content: 'Unified three-provider synthesis answer.',
+            createdAt: '2026-12-20T00:00:00Z',
+            mode: 'council',
+            synthesisBasis: ['claude', 'antigravity', 'codex'],
+            synthesizer: 'codex',
+            contributions: [
+              { provider: 'claude', model: 'sonnet', effort: 'medium', status: 'done', content: 'Claude view.' },
+              { provider: 'antigravity', model: 'gemini-helium-medium', effort: 'medium', status: 'done', content: 'Antigravity view.' },
+              { provider: 'codex', model: 'gpt-6.2-sol', effort: 'medium', status: 'done', content: 'Codex view.' },
+            ],
+          },
+        ]}
+        catalog={DEFAULT_MODELS}
+        activeProjectName="NEXUS"
+        onUseStarter={() => {}}
+        onOpenDiffInDrawer={() => {}}
+      />
+    );
+    expect(screen.getByText('unified from')).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Compare Claude · Antigravity · Codex/i })).toBeTruthy();
+    expect(screen.getByText('Unified three-provider synthesis answer.')).toBeTruthy();
   });
 
   it('renders GFM Markdown tables cleanly without breaking inline pipe prose', async () => {
@@ -606,5 +657,124 @@ describe('NEXUS V2 Codex-style Desktop UI', () => {
     expect(link.getAttribute('href')).toBe('/exams/');
     expect(link.getAttribute('target')).toBe('_blank');
     expect(link.getAttribute('rel')).toContain('noopener');
+  });
+
+  it('enforces local API token sign-in on 401/auth_required, clears input, stores no token in localStorage, and retries on login', async () => {
+    let authed = false;
+    const store = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => void store.set(k, v),
+      removeItem: (k: string) => void store.delete(k),
+      clear: () => store.clear(),
+    });
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      const u = String(url);
+      if (u.includes('/api/auth/status')) {
+        return new Response(JSON.stringify({ auth_required: true, authenticated: authed }), { status: 200 });
+      }
+      if (u.includes('/api/auth/login') && init?.method === 'POST') {
+        const parsed = JSON.parse(String(init.body ?? '{}')) as { token?: string };
+        if (parsed.token === 'valid-local-token-32chars-minimum!') {
+          authed = true;
+          return new Response(JSON.stringify({ authenticated: true }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ detail: 'invalid token' }), { status: 401 });
+      }
+      if (u.includes('/api/auth/logout') && init?.method === 'POST') {
+        authed = false;
+        return new Response(JSON.stringify({ authenticated: false }), { status: 200 });
+      }
+      if (!authed) {
+        return new Response(JSON.stringify({ error: 'auth_required' }), { status: 401 });
+      }
+      if (u.includes('/api/models') || u.includes('/api/threads')) {
+        return new Response(JSON.stringify({ detail: 'Not found' }), { status: 404 });
+      }
+      if (u.includes('/api/projects')) {
+        return new Response(
+          JSON.stringify({
+            projects: [
+              { project_id: 'nexus-auth-ok', name: 'Protected Repo', root_path: 'C:\\Projects\\NEXUS', origin_source: 'codex', detected_stack: [], summary: '', worktrees: [], is_self: true, markers: [] },
+            ],
+            total: 1,
+            roots: [],
+            last_scanned_at: '',
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(JSON.stringify({ providers: [], events: [], settings: {}, roles: [], handoffs: [], checkpoints: [] }), { status: 200 });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(<App />);
+    expect(await screen.findByRole('heading', { name: /Sign in to NEXUS/i })).toBeTruthy();
+
+    const input = screen.getByLabelText('NEXUS API token') as HTMLInputElement;
+    await act(async () => {
+      fireEvent.change(input, { target: { value: 'bad-token' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+    });
+    expect(await screen.findByRole('alert')).toBeTruthy();
+    expect(input.value).toBe('');
+
+    await act(async () => {
+      fireEvent.change(input, { target: { value: 'valid-local-token-32chars-minimum!' } });
+      fireEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+    });
+    expect(await screen.findByText('Protected Repo')).toBeTruthy();
+    expect(screen.queryByRole('heading', { name: /Sign in to NEXUS/i })).toBeNull();
+    expect(Array.from(store.values()).join('')).not.toContain('valid-local-token');
+
+    // Sign out clears cookie cleanly and re-opens sign-in dialog.
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Open system and failover status' }));
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Security' }));
+    const signOutBtn = await screen.findByRole('button', { name: 'Sign out' });
+    await act(async () => {
+      fireEvent.click(signOutBtn);
+    });
+    expect(await screen.findByRole('heading', { name: /Sign in to NEXUS/i })).toBeTruthy();
+  });
+
+  it('re-opens sign-in dialog on mid-session 401 and forwards typed getAuthHeaders() hook when registered', async () => {
+    setAuthHeadersProvider(() => ({ Authorization: 'Bearer hook-secret-token' }));
+    try {
+      let rejectProtected = false;
+      const fetchMock = vi.fn(async (url: string, _init?: RequestInit) => {
+        const u = String(url);
+        if (u.includes('/api/auth/status')) {
+          return new Response(JSON.stringify({ auth_required: true, authenticated: true }), { status: 200 });
+        }
+        if (rejectProtected && u.includes('/api/projects/rescan')) {
+          return new Response(JSON.stringify({ error: 'auth_required' }), { status: 401 });
+        }
+        if (u.includes('/api/models') || u.includes('/api/threads')) {
+          return new Response(JSON.stringify({ detail: 'Not found' }), { status: 404 });
+        }
+        if (u.includes('/api/projects')) {
+          return new Response(JSON.stringify({ projects: [], total: 0, roots: [], last_scanned_at: '' }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ providers: [], events: [], settings: {}, roles: [], handoffs: [], checkpoints: [] }), { status: 200 });
+      });
+      vi.stubGlobal('fetch', fetchMock);
+
+      await authFetch('/api/v1/status');
+      const firstCallInit = fetchMock.mock.calls[0]?.[1] as RequestInit | undefined;
+      expect((firstCallInit?.headers as Record<string, string>)?.Authorization).toBe('Bearer hook-secret-token');
+
+      render(<App />);
+      await screen.findByText('What should we build next?');
+
+      rejectProtected = true;
+      await act(async () => {
+        fireEvent.click(screen.getByTitle('Rescan workspace projects'));
+      });
+      expect(await screen.findByRole('heading', { name: /Sign in to NEXUS/i })).toBeTruthy();
+    } finally {
+      setAuthHeadersProvider(null);
+    }
   });
 });

@@ -1,4 +1,5 @@
-import { API_BASE, api } from './api';
+import { api } from './api';
+import { authFetch } from './auth';
 import { DEFAULT_MODELS, EFFORT_LEVELS } from './models';
 import { PROVIDER_IDS, isProviderId } from './providers';
 import type { ProviderId } from './types';
@@ -75,7 +76,7 @@ export async function fetchModelCatalog(): Promise<ModelCatalogResponse> {
     source: 'default_catalog',
   };
   try {
-    const res = await fetch(`${API_BASE}/api/models`);
+    const res = await authFetch('/api/models');
     if (!res.ok) return fallback;
     const data = (await res.json()) as {
       providers?: Record<string, Record<string, unknown>>;
@@ -317,7 +318,7 @@ export function expandContractMessage(raw: Record<string, unknown>): ThreadMessa
 export async function fetchThreads(projectId?: string): Promise<{ threads: ThreadRecord[]; source: 'live_api' | 'local' }> {
   try {
     const qs = projectId && projectId !== 'all-projects' ? `?project_id=${encodeURIComponent(projectId)}&limit=50` : '?limit=50';
-    const res = await fetch(`${API_BASE}/api/threads${qs}`);
+    const res = await authFetch(`/api/threads${qs}`);
     if (!res.ok) return { threads: readLocalThreads(), source: 'local' };
     const data = (await res.json()) as { threads?: Array<Record<string, unknown>> };
     const arr = Array.isArray(data?.threads) ? data.threads : [];
@@ -332,7 +333,7 @@ export async function fetchThreads(projectId?: string): Promise<{ threads: Threa
 
 export async function fetchThreadMessages(threadId: string): Promise<ThreadMessage[] | null> {
   try {
-    const res = await fetch(`${API_BASE}/api/threads/${encodeURIComponent(threadId)}`);
+    const res = await authFetch(`/api/threads/${encodeURIComponent(threadId)}`);
     if (!res.ok) return null;
     const data = (await res.json()) as { messages?: Array<Record<string, unknown>> };
     const rawMsgs = Array.isArray(data?.messages) ? data.messages : [];
@@ -345,7 +346,7 @@ export async function fetchThreadMessages(threadId: string): Promise<ThreadMessa
 export async function createThread(projectId: string, title: string, mode: ExecutionModeV2): Promise<ThreadRecord> {
   const now = new Date().toISOString();
   try {
-    const res = await fetch(`${API_BASE}/api/threads`, {
+    const res = await authFetch('/api/threads', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ project_id: projectId, title }),
@@ -374,7 +375,7 @@ export async function createThread(projectId: string, title: string, mode: Execu
 export async function deleteThread(id: string): Promise<void> {
   deleteLocalThread(id);
   try {
-    await fetch(`${API_BASE}/api/threads/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    await authFetch(`/api/threads/${encodeURIComponent(id)}`, { method: 'DELETE' });
   } catch {
     // best effort
   }
@@ -382,7 +383,7 @@ export async function deleteThread(id: string): Promise<void> {
 
 export async function cancelThreadMessage(threadId: string, messageId?: string): Promise<boolean> {
   try {
-    const res = await fetch(`${API_BASE}/api/threads/${encodeURIComponent(threadId)}/cancel`, {
+    const res = await authFetch(`/api/threads/${encodeURIComponent(threadId)}/cancel`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(messageId ? { message_id: messageId } : {}),
@@ -407,7 +408,7 @@ export async function checkThreadTopic(
   projectId?: string
 ): Promise<TopicCheckResult | null> {
   try {
-    const res = await fetch(`${API_BASE}/api/threads/${encodeURIComponent(threadId)}/topic-check`, {
+    const res = await authFetch(`/api/threads/${encodeURIComponent(threadId)}/topic-check`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -471,7 +472,7 @@ export async function sendThreadPrompt(
 
   if (thread.source === 'live_api') {
     try {
-      const res = await fetch(`${API_BASE}/api/threads/${encodeURIComponent(thread.id)}/messages`, {
+      const res = await authFetch(`/api/threads/${encodeURIComponent(thread.id)}/messages`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -629,8 +630,8 @@ export async function consumeContractSse(
   callbacks: StreamCallbacks,
   signal?: AbortSignal
 ): Promise<ThreadMessage> {
-  const url = streamUrl.startsWith('http') ? streamUrl : `${API_BASE}${streamUrl}`;
-  const res = await fetch(url, {
+  const url = streamUrl;
+  const res = await authFetch(url, {
     headers: { Accept: 'text/event-stream' },
     signal,
   });
