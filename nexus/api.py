@@ -647,6 +647,20 @@ def create_app(
         except ApiError as exc:
             return _api_error(exc)
 
+    @app.get("/api/v1/quarantine")
+    def get_quarantine() -> dict[str, Any]:
+        """Projects that refuse live runs because a worker's teardown failed (sticky) or is still running (self-lifting)."""
+        return {"schema_version": 1, **coordinator.orchestrator.quarantine_status()}
+
+    @app.post("/api/v1/quarantine/clear")
+    def clear_quarantine(body: dict[str, Any] = Body(...)):
+        project_id = body.get("project_id")
+        if not isinstance(project_id, str) or not project_id or len(project_id) > 200:
+            return _api_error(ApiError(422, "invalid_request", details=[{"field": "project_id", "msg": "required string of at most 200 characters"}]))
+        cleared = coordinator.orchestrator.clear_quarantine(project_id)
+        coordinator.store.audit("operator", "quarantine.clear", project_id, "cleared" if cleared else "nothing to clear")
+        return {"project_id": project_id, "cleared": cleared}
+
     @app.post("/api/threads/{thread_id}/topic-check")
     def topic_check(thread_id: str, body: dict[str, Any] = Body(...)):
         prompt, project_id = body.get("prompt"), body.get("project_id")
