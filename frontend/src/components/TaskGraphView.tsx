@@ -56,6 +56,8 @@ export function TaskGraphView({ tasks, selectedId, onSelect }: Props) {
       return {
         id: t.id,
         position: { x: col * 290 + 30, y: row * 125 + 30 },
+        width: 240,
+        height: 84,
         data: {
           label: (
             <div className="text-left leading-tight">

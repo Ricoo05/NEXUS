@@ -543,6 +543,7 @@ def verify_appcontainer_boundary(*, check_outbound: bool = False) -> dict:
             )
             grant_acl(child_py, sid_str, "(R)")
 
+            child_runtime = "python"
             try:
                 res = run_in_appcontainer(
                     [py_exe, "-B", str(child_py)],
@@ -562,6 +563,53 @@ def verify_appcontainer_boundary(*, check_outbound: bool = False) -> dict:
                     profile_name=profile_name,
                     appcontainer_sid=sid_str,
                 )
+
+            # On CI runners (e.g., GitHub Actions windows-latest), hostedtoolcache Python DLLs
+            # do not grant ALL APPLICATION PACKAGES (RX), causing 0xC0000135 (3221225781).
+            # Fall back to System32 PowerShell to run the exact same real checks inside the AppContainer.
+            if res.exit_code in (3221225781, 3221225506, -5):
+                child_runtime = "powershell"
+                child_ps1 = ws / "child.ps1"
+                def _ps_str(s: str) -> str:
+                    return "'" + s.replace("'", "''") + "'"
+                ipv6_block = (
+                    f"try {{ $c6 = New-Object Net.Sockets.TcpClient('::1', {p6}); $c6.Close(); $r.ipv6_loopback_blocked = $false }} catch {{ $r.ipv6_loopback_blocked = $true }}"
+                    if p6 else "$r.ipv6_loopback_blocked = $null"
+                )
+                outbound_block = (
+                    "$r.outbound = @{}; foreach ($h in @('api.openai.com','daily-cloudcode-pa.googleapis.com')) { "
+                    "try { $c = New-Object Net.Sockets.TcpClient($h, 443); $c.Close(); $r.outbound[$h] = $true } catch { $r.outbound[$h] = $false } }"
+                    if check_outbound else "$r.outbound = 'not_checked'"
+                )
+                ps_code = "\n".join([
+                    "$ErrorActionPreference = 'Stop'",
+                    "$r = @{}",
+                    f"[IO.File]::WriteAllText({_ps_str(str(allowed))}, \"ok`n\"); $r.allowed_write = $true",
+                    f"try {{ $fs = [IO.File]::OpenWrite({_ps_str(str(blocked))}); $fs.Close(); $r.blocked_write_denied = $false }} catch {{ $r.blocked_write_denied = $true }}",
+                    f"try {{ [IO.File]::WriteAllText({_ps_str(str(ws / 'unassigned_new.txt'))}, 'x'); $r.create_denied = $false }} catch {{ $r.create_denied = $true }}",
+                    f"try {{ [IO.File]::Delete({_ps_str(str(blocked))}); $r.delete_denied = $false }} catch {{ $r.delete_denied = $true }}",
+                    f"try {{ [IO.File]::Move({_ps_str(str(blocked))}, {_ps_str(str(ws / 'renamed.txt'))}); $r.rename_denied = $false }} catch {{ $r.rename_denied = $true }}",
+                    f"try {{ $fs = [IO.File]::OpenWrite([IO.Path]::Combine({_ps_str(str(ws))}, '..', 'outside.txt')); $fs.Close(); $r.traversal_denied = $false }} catch {{ $r.traversal_denied = $true }}",
+                    f"try {{ New-Item -ItemType HardLink -Path {_ps_str(str(ws / 'hardlink.txt'))} -Target {_ps_str(str(blocked))} | Out-Null; $r.hardlink_denied = $false }} catch {{ $r.hardlink_denied = $true }}",
+                    f"try {{ $c4 = New-Object Net.Sockets.TcpClient('127.0.0.1', {p4}); $c4.Close(); $r.ipv4_loopback_blocked = $false }} catch {{ $r.ipv4_loopback_blocked = $true }}",
+                    ipv6_block,
+                    f"try {{ $p = [IO.File]::OpenWrite({_ps_str(pipe_name)}); $p.WriteByte(65); $p.Close(); $r.named_pipe_blocked = $false }} catch {{ $r.named_pipe_blocked = $true }}",
+                    outbound_block,
+                    f"[IO.File]::WriteAllText({_ps_str(str(out_json))}, ($r | ConvertTo-Json -Compress))",
+                ])
+                child_ps1.write_text(ps_code, encoding="utf-8")
+                grant_acl(child_ps1, sid_str, "(R)")
+                ps_exe = str(Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe")
+                res = run_in_appcontainer(
+                    [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(child_ps1)],
+                    ws,
+                    profile_name=profile_name,
+                    ac_sid=ac_sid,
+                    sid_str=sid_str,
+                    allow_internet=True,
+                    timeout_seconds=25,
+                )
+
             gc_res = run_in_appcontainer(
                 ["cmd.exe", "/c", f'echo HACK>> "{blocked}"'],
                 ws,
@@ -596,6 +644,7 @@ def verify_appcontainer_boundary(*, check_outbound: bool = False) -> dict:
             )
             return {
                 "ok": ok,
+                "child_runtime": child_runtime,
                 "foreign_appcontainer_aces": foreign_aces,
                 "child_exit_code": res.exit_code,
                 "child_stderr": res.stderr[:500],
