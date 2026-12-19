@@ -1,4 +1,4 @@
-import { Fragment, useState } from 'react';
+import { Fragment, memo, useState } from 'react';
 import { Check, Copy } from 'lucide-react';
 
 const SAFE_URL = /^(https?:\/\/|mailto:)/i;
@@ -173,7 +173,7 @@ function renderInline(text: string): React.ReactNode[] {
 }
 
 /** Fast, zero-dependency, XSS-safe Markdown renderer with syntax-highlighted code blocks. */
-export function MarkdownView({ content }: { content: string }) {
+export const MarkdownView = memo(function MarkdownView({ content }: { content: string }) {
   const blocks: React.ReactNode[] = [];
   const lines = content.replace(/\r\n/g, '\n').split('\n');
   let i = 0;
@@ -333,4 +333,4 @@ export function MarkdownView({ content }: { content: string }) {
   }
 
   return <div className="nexus-markdown min-w-0 break-words">{blocks}</div>;
-}
+});

@@ -3,6 +3,7 @@ import { Command } from 'cmdk';
 import {
   FileCheck2,
   FolderGit2,
+  LogOut,
   MessageSquare,
   PanelRight,
   Plus,
@@ -27,6 +28,7 @@ export interface PaletteProps {
   onRescan: () => void;
   onRunAuthCheck: () => void;
   onOpenSyncModal: () => void;
+  onSignOut?: () => void;
 }
 
 const ITEM_CLS =
@@ -99,6 +101,11 @@ export function CommandPalette(props: PaletteProps) {
               <Command.Item className={ITEM_CLS} onSelect={run(() => props.onOpenDrawer('logs'))}>
                 <PanelRight className="h-3.5 w-3.5 text-zinc-400" /> Open Raw Logs
               </Command.Item>
+              {props.onSignOut && (
+                <Command.Item className={ITEM_CLS} onSelect={run(props.onSignOut)}>
+                  <LogOut className="h-3.5 w-3.5 text-zinc-400" /> Sign Out
+                </Command.Item>
+              )}
             </Command.Group>
 
             <Command.Group heading="Modes" className="px-1 text-[10px] uppercase tracking-wider text-zinc-400 [&_[cmdk-group-heading]]:px-2.5 [&_[cmdk-group-heading]]:py-1.5">
