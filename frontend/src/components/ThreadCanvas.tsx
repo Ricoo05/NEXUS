@@ -280,7 +280,7 @@ export function ThreadCanvas({ messages, catalog, activeProjectName, onUseStarte
                       </span>
                     ))}
                     {msg.hedge && (
-                      <span className="inline-flex items-center gap-1.5 rounded-full border border-[#262932] bg-[#13151B] px-2.5 py-1 font-mono text-[10.5px] text-zinc-400">
+                      <span className="inline-flex items-center gap-1.5 rounded-full border border-nx-line2 bg-nx-panel px-2.5 py-1 font-mono text-[10.5px] text-zinc-400">
                         backup started after {formatHedgeSeconds(msg.hedge.afterMs)}
                       </span>
                     )}
@@ -339,7 +339,7 @@ export function ThreadCanvas({ messages, catalog, activeProjectName, onUseStarte
                     </span>
                   )}
                   {!msg.streaming && msg.hedged && (
-                    <span className="rounded-full border border-[#262932] bg-[#14161B] px-2 py-0.5 text-zinc-300">
+                    <span className="rounded-full border border-nx-line2 bg-nx-panel px-2 py-0.5 text-zinc-300">
                       hedged
                     </span>
                   )}
@@ -388,7 +388,7 @@ export function ThreadCanvas({ messages, catalog, activeProjectName, onUseStarte
               {msg.content ? (
                 <div>
                   {msg.provisional && (
-                    <div className="mb-2 inline-flex items-center gap-1.5 rounded-full border border-[#262932] bg-[#14161B] px-2.5 py-0.5 font-mono text-[10.5px] text-zinc-400">
+                    <div className="mb-2 inline-flex items-center gap-1.5 rounded-full border border-nx-line2 bg-nx-panel px-2.5 py-0.5 font-mono text-[10.5px] text-zinc-400">
                       <Loader2 className="h-3 w-3 animate-spin text-zinc-400" />
                       <span>Draft, refining...</span>
                       {msg.provisionalProvider && (
