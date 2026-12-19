@@ -1,5 +1,6 @@
 import { api } from './api';
 import { authFetch } from './auth';
+import { TOOL_REQUESTED_EVENT } from './plugins';
 import { DEFAULT_MODELS, EFFORT_LEVELS } from './models';
 import { PROVIDER_IDS, isProviderId } from './providers';
 import type { ProviderId } from './types';
@@ -828,6 +829,10 @@ export async function consumeContractSse(
         callbacks.onAssistantUpdate(current);
         break;
       }
+      case 'tool_requested':
+        // A model asked for a tool. Nothing has run; tell the UI so the approval card can appear.
+        if (typeof window !== 'undefined') window.dispatchEvent(new CustomEvent(TOOL_REQUESTED_EVENT));
+        break;
       case 'message_done':
         if (data.message && typeof data.message === 'object') {
           const expanded = expandContractMessage(data.message as Record<string, unknown>);

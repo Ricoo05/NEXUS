@@ -24,9 +24,10 @@ import type {
   ProviderId,
 } from '../types';
 import type { FileDiffCard } from '../v2Types';
+import { PluginsPanel } from './PluginsPanel';
 import { SecurityPills } from './SecurityPills';
 
-export type DrawerTab = 'diffs' | 'failover' | 'security' | 'logs';
+export type DrawerTab = 'diffs' | 'failover' | 'security' | 'plugins' | 'logs';
 
 interface Props {
   open: boolean;
@@ -62,6 +63,7 @@ const TABS: Array<{ id: DrawerTab; label: string }> = [
   { id: 'diffs', label: 'Diffs' },
   { id: 'failover', label: 'Failover' },
   { id: 'security', label: 'Security' },
+  { id: 'plugins', label: 'Plugins' },
   { id: 'logs', label: 'Logs' },
 ];
 
@@ -493,6 +495,8 @@ export function RightDrawer(props: Props) {
             </div>
           </div>
         )}
+
+        {tab === 'plugins' && <PluginsPanel onNotify={props.onNotify} />}
 
         {tab === 'logs' && (
           <div className="space-y-2.5">

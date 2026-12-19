@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ExternalLink, PanelLeftOpen, PanelRightOpen, Search, X } from 'lucide-react';
 import { API_BASE, api } from './api';
 import { authFetch, fetchAuthStatus, logoutSession, subscribeAuthRequired } from './auth';
+import { TOOL_REQUESTED_EVENT } from './plugins';
 import { AuthDialog } from './components/AuthDialog';
 import { CommandPalette } from './components/CommandPalette';
 import { Composer } from './components/Composer';
@@ -632,6 +633,16 @@ export function App() {
     setDrawerTab(tab);
     setDrawerOpen(true);
   };
+
+  useEffect(() => {
+    // A model asked for a tool: surface the approval card right away. Nothing has run.
+    const show = () => {
+      setDrawerTab('plugins');
+      setDrawerOpen(true);
+    };
+    window.addEventListener(TOOL_REQUESTED_EVENT, show);
+    return () => window.removeEventListener(TOOL_REQUESTED_EVENT, show);
+  }, []);
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-transparent text-zinc-100">
