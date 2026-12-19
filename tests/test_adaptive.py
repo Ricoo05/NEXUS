@@ -112,7 +112,7 @@ class ModeAndEffortTests(unittest.TestCase):
 
 class ConsensusTests(unittest.TestCase):
     def test_similarity_bounds(self) -> None:
-        self.assertEqual(similarity("the cat sat on the mat", "the cat sat on the mat"), 1.0)
+        self.assertAlmostEqual(similarity("the cat sat on the mat", "the cat sat on the mat"), 1.0)
         self.assertEqual(similarity("alpha beta gamma", "delta epsilon zeta"), 0.0)
 
     def test_outlier_and_central(self) -> None:
@@ -294,3 +294,40 @@ class HedgeTests(unittest.TestCase):
         self.assertEqual(msg["status"], "done")
         self.assertEqual(msg["synthesis"]["provider"], "codex")
         self.assertTrue(msg["failover"])
+
+
+class CleanupAndProvisionalTests(unittest.TestCase):
+    def test_cut_member_cleanup_finishes_before_message_done(self) -> None:
+        finished = threading.Event()
+
+        class Slow(ScriptedRunner):
+            def run(self, request, emit):
+                if request.provider == "codex" and request.role != "synthesizer":
+                    try:
+                        while not request.cancel_event.is_set():
+                            time.sleep(0.01)
+                        time.sleep(0.4)  # simulates icacls /remove and job-object teardown in the worker's finally
+                    finally:
+                        finished.set()
+                    return AgentOutcome(status="failed", error_code="cancelled", text="")
+                return super().run(request, emit)
+
+        orch = make(Slow({"claude": ("alpha beta gamma delta " * 5, 0.0), "antigravity": ("one two three four " * 5, 0.05)}))
+        orch.STRAGGLER_GRACE_MIN_S = 0.2
+        msg = post(orch, {"prompt": "Audit the production design and compare approaches.", "mode": "auto"})
+        self.assertEqual(msg["agents"]["codex"]["error_code"], "straggler_cut")
+        self.assertTrue(finished.is_set(), "message completed before the cut member finished cleaning up")
+
+    def test_provisional_answer_arrives_before_synthesis(self) -> None:
+        orch = make(ScriptedRunner({"claude": ("alpha beta gamma delta " * 5, 0.0), "antigravity": ("one two three four " * 5, 0.2),
+                                    "codex": ("red green blue yellow " * 5, 0.2)}))
+        msg = post(orch, {"prompt": "Audit the production design and compare approaches.", "mode": "auto"})
+        names = [e["event"] for e in orch.store.list_events(msg["id"])]
+        self.assertIn("provisional_answer", names)
+        self.assertLess(names.index("provisional_answer"), names.index("synthesis_done"))
+        self.assertEqual(names.count("provisional_answer"), 1)
+
+    def test_explicit_council_has_no_provisional_event(self) -> None:
+        orch = make(ScriptedRunner({p: ("alpha beta gamma delta " * 5, 0.0) for p in ORDER}))
+        msg = post(orch, {"prompt": "hello", "mode": "council"})
+        self.assertNotIn("provisional_answer", [e["event"] for e in orch.store.list_events(msg["id"])])

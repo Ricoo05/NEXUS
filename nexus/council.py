@@ -488,6 +488,7 @@ class Orchestrator:
         self._lock = threading.Lock()
         # Process-local telemetry from real outcomes (never invented): runs, ok, rolling average duration per provider.
         self._stats: dict[str, dict[str, float]] = {}
+        self._cut_futures: dict[str, list[Any]] = {}  # message_id -> cancelled futures to join before message_done
         self._cut: set[tuple[str, str]] = set()  # (message_id, provider) members cut as stragglers: their late events are muted
         self._ctx_cache: dict[str, tuple[float, str]] = {}
 
@@ -662,6 +663,7 @@ class Orchestrator:
             message["status"] = "failed"
         finally:
             try:
+                self._join_cut(message["id"])  # cancelled workers must finish their ACL/process cleanup before the run is 'done'
                 self.store.save_message(message)
                 self._emit(message, "message_done", status=message["status"], message=message)
             finally:
@@ -672,6 +674,13 @@ class Orchestrator:
                 done = self._done.get(message["id"])
                 if done:
                     done.set()
+
+    def _join_cut(self, message_id: str, timeout: float = 10.0) -> None:
+        from concurrent.futures import wait
+        with self._lock:
+            futures = self._cut_futures.pop(message_id, [])
+        if futures:
+            wait(futures, timeout=timeout)
 
     def _resolve_auto(
         self, prompt: str, configs: dict[str, dict[str, Any]], overrides: Mapping[str, Any], *, simulated: bool, primary: str | None,
@@ -892,6 +901,7 @@ class Orchestrator:
             provider = futures[future]
             with self._lock:
                 self._cut.add((message["id"], provider))
+                self._cut_futures.setdefault(message["id"], []).append(future)
             cancel[provider].set()
             self._emit(message, "agent_done", provider=provider, status="skipped", text="", error_code="hedge_lost", duration_ms=0,
                        usage=None, diff_ref=None, part_id=None, warnings=["stopped because another provider answered first"],
@@ -989,8 +999,14 @@ class Orchestrator:
         outcomes: dict[str, AgentOutcome] = {}
         quorum_at: float | None = None
 
+        provisional_sent = False
+
         def record(provider: str, outcome: AgentOutcome) -> None:
+            nonlocal provisional_sent
             outcomes[provider] = outcome
+            if adaptive and not provisional_sent and outcome.status == "ok" and outcome.text and len(chain) > 1:
+                provisional_sent = True  # time-to-first-answer = fastest member; the refined answer follows
+                self._emit(message, "provisional_answer", provider=provider, text=outcome.text, basis=[provider])
             req = requests.get(provider) or AgentRequest(provider=provider, model=message["provider_configs"][provider]["model"],
                                                          effort=message["provider_configs"][provider]["effort"], prompt="", project_id=message["project_id"])
             message["agents"][provider] = self._agent_record(req, outcome)
@@ -1017,6 +1033,7 @@ class Orchestrator:
                         provider = futures[future]
                         with self._lock:
                             self._cut.add((message["id"], provider))
+                            self._cut_futures.setdefault(message["id"], []).append(future)
                         member_cancel[provider].set()
                         self._emit(message, "agent_done", provider=provider, status="skipped", text="", error_code="straggler_cut",
                                    duration_ms=int((time.monotonic() - started) * 1000), usage=None, diff_ref=None, part_id=None,

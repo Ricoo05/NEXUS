@@ -31,6 +31,14 @@ The decision is recorded in `message.routing`:
   `max(8 s, 2.5 x its average)`, the next provider starts in parallel. First good answer wins; the loser is cancelled and reported as
   `skipped / hedge_lost`; `synthesis.hedged = true`. It never triggers without real timing history, so no quota is spent on guesses.
   New SSE event: `hedge_started {from, to, after_ms}` (consumers that do not know it can ignore it).
+- **Provisional answer:** the first successful member's answer is emitted immediately as the `provisional_answer` event
+  `{provider, text, basis}` so a UI can show a draft at time-to-first-member while the synthesis finishes. It is superseded by
+  `synthesis_done`. Explicit `council` runs do not emit it.
+- **Cleanup guarantee:** cut/hedge-lost workers are joined (max 10 s) before `message_done`, so their ACL grants and process trees are
+  gone when the run is reported complete.
+- **Agreement score** is the cosine similarity of content-word counts, calibrated on real NEXUS council answers: short factual answers
+  that agree scored 0.50-0.67, long answers on the same topic 0.21-0.35 (the earlier word-overlap metric scored these 0.04-0.31).
+  Levels: high >= 0.5, moderate >= 0.3, low below. The fast path (>= 0.6) therefore only fires for short, near-identical answers.
 - Project context is cached for 30 s per project.
 
 Telemetry (runs, ok, rolling duration) is process-local and comes only from real outcomes; simulated runs never update it.

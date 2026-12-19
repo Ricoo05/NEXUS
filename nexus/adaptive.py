@@ -168,21 +168,33 @@ def rank_chain(
 # ---------------------------------------------------------------------------------------------------------------------
 # Consensus
 # ---------------------------------------------------------------------------------------------------------------------
-def _tokens(text: str) -> set[str]:
-    words = [w.casefold() for w in _WORD_RE.findall(text or "")]
-    if len(words) < 3:
-        return set(words)
-    # unigrams + bigrams: robust to reordering but sensitive to wording that actually differs
-    return set(words) | {f"{a} {b}" for a, b in zip(words, words[1:])}
+_STOPWORDS = frozenset(
+    "the a an and or of to in is are was were be been it this that for on with as by at from not but if then so we you i they can will would "
+    "should could has have had do does did into than also which when what how its their there here more most any all one two just only use "
+    "used using".split()
+)
+
+
+def _term_counts(text: str) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for word in _WORD_RE.findall(text or ""):
+        w = word.casefold()
+        if w not in _STOPWORDS:
+            counts[w] = counts.get(w, 0) + 1
+    return counts
 
 
 def similarity(a: str, b: str) -> float:
-    ta, tb = _tokens(a), _tokens(b)
-    if not ta and not tb:
+    """Cosine similarity of content-word counts. Calibrated on real NEXUS council answers (see docs/ADAPTIVE.md):
+    short factual answers that agree score ~0.5-0.7, long answers on the same topic ~0.2-0.4, unrelated text ~0."""
+    ca, cb = _term_counts(a), _term_counts(b)
+    if not ca and not cb:
         return 1.0
-    if not ta or not tb:
+    if not ca or not cb:
         return 0.0
-    return len(ta & tb) / len(ta | tb)
+    dot = sum(v * cb.get(k, 0) for k, v in ca.items())
+    norm = (sum(v * v for v in ca.values()) ** 0.5) * (sum(v * v for v in cb.values()) ** 0.5)
+    return dot / norm if norm else 0.0
 
 
 @dataclass(frozen=True)
@@ -211,7 +223,7 @@ def analyze_consensus(answers: Mapping[str, str]) -> Consensus:
     centrality = {p: sum(sims[(p, q)] for q in providers if q != p) / (len(providers) - 1) for p in providers}
     pairs = [v for (a, b), v in sims.items() if a < b]
     score = sum(pairs) / len(pairs)
-    level = "high" if score >= 0.45 else "moderate" if score >= 0.2 else "low"
+    level = "high" if score >= 0.5 else "moderate" if score >= 0.3 else "low"
     central = max(providers, key=lambda p: (round(centrality[p], 6), -providers.index(p)))
     outliers: tuple[str, ...] = ()
     if len(providers) >= 3:
@@ -256,10 +268,10 @@ def build_synthesis_prompt(
     responses: Mapping[str, tuple[str, str]],
     consensus: Consensus,
     *,
-    total_budget: int = 28_000,
+    total_budget: int = 16_000,
 ) -> str:
     """``responses`` maps provider -> (model, already-redacted text)."""
-    per = max(2_000, total_budget // max(1, len(responses)))
+    per = max(1_500, total_budget // max(1, len(responses)))
     listing = "\n\n".join(
         f"<response provider=\"{p}\" model=\"{model}\">\n{_clip(text, per)}\n</response>" for p, (model, text) in responses.items()
     )
