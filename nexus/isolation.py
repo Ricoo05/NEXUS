@@ -20,6 +20,7 @@ import re
 import secrets
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -31,10 +32,17 @@ from typing import Iterable, Iterator
 INTERNET_CLIENT_CAPABILITY_SID = "S-1-15-3-1"
 _PAID_API_ENV_VARS = frozenset({
     "OPENAI_API_KEY",
+    "OPENAI_BASE_URL",
+    "OPENAI_API_BASE",
     "OPENAI_ADMIN_KEY",
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
     "GOOGLE_APPLICATION_CREDENTIALS",
+    "GOOGLE_CLOUD_QUOTA_PROJECT",
+    "GOOGLE_GEMINI_BASE_URL",
+    "GOOGLE_GENAI_USE_VERTEXAI",
+    "GOOGLE_GENAI_USE_ENTERPRISE",
+    "AGY_ADC_AUTH",
     "ANTHROPIC_API_KEY",
     "AZURE_OPENAI_API_KEY",
     "CODEX_ACCESS_TOKEN",
@@ -46,6 +54,9 @@ _PAID_API_ENV_VARS = frozenset({
     "ANTHROPIC_FOUNDRY_API_KEY",
     "ANTHROPIC_FOUNDRY_AUTH_TOKEN",
     "AWS_BEARER_TOKEN_BEDROCK",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
     "CLAUDE_CODE_OAUTH_TOKEN",
     "CLAUDE_CODE_USE_BEDROCK",
     "CLAUDE_CODE_USE_VERTEX",
@@ -61,6 +72,12 @@ def build_worker_env(
 ) -> dict[str, str]:
     """Return a minimal environment stripping paid API keys unless explicitly authorized."""
     src = dict(os.environ if base_env is None else base_env)
+    if worker_home is not None and not allow_paid_api_env:
+        # Do not inherit arbitrary host keys, proxy overrides, or launcher secrets.
+        system_vars = {"PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC",
+                       "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMW6432", "NUMBER_OF_PROCESSORS",
+                       "PROCESSOR_ARCHITECTURE", "PROCESSOR_IDENTIFIER", "OS"}
+        src = {key.upper(): value for key, value in src.items() if key.upper() in system_vars}
     if not allow_paid_api_env:
         for key in list(src):
             if key.upper() in _PAID_API_ENV_VARS:
@@ -99,15 +116,19 @@ _CREATE_UNICODE_ENVIRONMENT = 0x00000400
 _HRESULT_ERROR_ALREADY_EXISTS = -2147024713  # 0x800700B7
 _EXTENDED_STARTUPINFO_PRESENT = 0x00080000
 _PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES = 0x00020009
+_PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x00020002
 _STARTF_USESTDHANDLES = 0x00000100
 _CREATE_NO_WINDOW = 0x08000000
+_CREATE_SUSPENDED = 0x00000004
+_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
 _GENERIC_WRITE = 0x40000000
 _CREATE_ALWAYS = 2
 _FILE_ATTRIBUTE_NORMAL = 0x80
 _WAIT_TIMEOUT = 0x00000102
 _PIPE_ACCESS_INBOUND = 0x00000001
 _PIPE_TYPE_BYTE = 0x00000000
-_PIPE_WAIT = 0x00000000
+_PIPE_NOWAIT = 0x00000001
 _INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 _S_1_15_RE = re.compile(r"\bS-1-15-(?:2|3)-[0-9-]+\b")
 
@@ -179,14 +200,64 @@ class _SECURITY_ATTRIBUTES(ctypes.Structure):
     ]
 
 
+class _JOB_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("per_process_time", ctypes.c_longlong), ("per_job_time", ctypes.c_longlong),
+        ("flags", wintypes.DWORD), ("minimum_working_set", ctypes.c_size_t),
+        ("maximum_working_set", ctypes.c_size_t), ("active_process_limit", wintypes.DWORD),
+        ("affinity", ctypes.c_size_t), ("priority_class", wintypes.DWORD),
+        ("scheduling_class", wintypes.DWORD),
+    ]
+
+
+class _JOB_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("basic", _JOB_BASIC_LIMIT_INFORMATION), ("io", ctypes.c_ulonglong * 6),
+        ("process_memory_limit", ctypes.c_size_t), ("job_memory_limit", ctypes.c_size_t),
+        ("peak_process_memory", ctypes.c_size_t), ("peak_job_memory", ctypes.c_size_t),
+    ]
+
+
+@contextmanager
+def _worker_job(kernel32):
+    """Closing the job terminates every descendant of the suspended launch."""
+    kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+    kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+    kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    job = kernel32.CreateJobObjectW(None, None)
+    if not job:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        limits = _JOB_EXTENDED_LIMIT_INFORMATION()
+        limits.basic.flags = _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        if not kernel32.SetInformationJobObject(job, _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                                                ctypes.byref(limits), ctypes.sizeof(limits)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        yield job
+    finally:
+        kernel32.CloseHandle(job)
+
+
 def _require_windows() -> None:
     if os.name != "nt":
         raise RuntimeError("Windows AppContainer isolation requires Windows.")
 
 
+def _system_tool(name: str) -> str:
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    directory = ctypes.create_unicode_buffer(32768)
+    length = kernel32.GetSystemDirectoryW(directory, len(directory))
+    if not 0 < length < len(directory):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return str(Path(directory.value) / name)
+
+
 def _current_user_sid() -> str:
     proc = subprocess.run(
-        ["whoami", "/user", "/fo", "csv", "/nh"],
+        [_system_tool("whoami.exe"), "/user", "/fo", "csv", "/nh"],
+        timeout=10,
         stdin=subprocess.DEVNULL,
         text=True,
         capture_output=True,
@@ -198,24 +269,34 @@ def _current_user_sid() -> str:
     return parts[1]
 
 
+def _reject_indirect_path(target: Path) -> None:
+    details = target.lstat()
+    if (stat.S_ISLNK(details.st_mode)
+            or getattr(details, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+            or (stat.S_ISREG(details.st_mode) and details.st_nlink != 1)):
+        raise ValueError(f"Refusing reparse point or multiply linked file: {target}")
+
+
 def _validate_contained_path(base: Path, target: Path) -> Path:
-    if target.is_symlink():
-        raise ValueError(f"Refusing symlink path: {target}")
     base_resolved = base.resolve(strict=True)
-    target_resolved = target.resolve(strict=True)
-    if not target_resolved.is_relative_to(base_resolved):
-        raise ValueError(f"Path escapes base directory: {target} not under {base_resolved}")
-    return target_resolved
+    target_path = Path(os.path.abspath(target))
+    relative = target_path.relative_to(base_resolved)
+    current = base_resolved
+    for part in relative.parts:
+        current = current / part
+        _reject_indirect_path(current)
+    return target_path
 
 
 def harden_directory_acl(directory: Path, appcontainer_sid: str, grant: str = "(RX)") -> None:
     """Strip inherited ACEs (avoiding stray %TEMP% capability SIDs) and grant only owner/system + target SID."""
     _require_windows()
+    _reject_indirect_path(directory)
     user_sid = _current_user_sid()
     target = str(directory.resolve(strict=True))
     res = subprocess.run(
         [
-            "icacls",
+            _system_tool("icacls.exe"),
             target,
             "/inheritance:r",
             "/grant:r",
@@ -225,6 +306,7 @@ def harden_directory_acl(directory: Path, appcontainer_sid: str, grant: str = "(
             f"*{appcontainer_sid}:{grant}",
         ],
         stdin=subprocess.DEVNULL,
+        timeout=10,
         text=True,
         capture_output=True,
         check=False,
@@ -238,12 +320,12 @@ def grant_acl(path: Path, appcontainer_sid: str, permission: str) -> None:
     _require_windows()
     if permission not in {"(R)", "(RX)", "(M)", "(OI)(CI)(RX)", "(OI)(CI)(M)"}:
         raise ValueError(f"Unsupported permission token: {permission!r}")
-    if path.is_symlink():
-        raise ValueError(f"Refusing to modify ACL on symlink: {path}")
+    _reject_indirect_path(path)
     target = str(path.resolve(strict=True))
     res = subprocess.run(
-        ["icacls", target, "/grant", f"*{appcontainer_sid}:{permission}"],
+        [_system_tool("icacls.exe"), target, "/grant:r", f"*{appcontainer_sid}:{permission}"],
         stdin=subprocess.DEVNULL,
+        timeout=10,
         text=True,
         capture_output=True,
         check=False,
@@ -257,8 +339,9 @@ def find_foreign_appcontainer_aces(path: Path, allowed_sids: Iterable[str]) -> l
     _require_windows()
     allowed = set(allowed_sids)
     res = subprocess.run(
-        ["icacls", str(path.resolve(strict=True))],
+        [_system_tool("icacls.exe"), str(path.resolve(strict=True))],
         stdin=subprocess.DEVNULL,
+        timeout=10,
         text=True,
         capture_output=True,
         check=True,
@@ -431,9 +514,11 @@ def run_in_appcontainer(
     kernel32.InitializeProcThreadAttributeList.argtypes = [
         ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(ctypes.c_size_t)
     ]
-    kernel32.InitializeProcThreadAttributeList(None, 1, 0, ctypes.byref(attr_size))
+    attribute_count = 1 if interactive else 2
+    kernel32.InitializeProcThreadAttributeList(None, attribute_count, 0, ctypes.byref(attr_size))
     attr_buf = ctypes.create_string_buffer(attr_size.value)
-    kernel32.InitializeProcThreadAttributeList(attr_buf, 1, 0, ctypes.byref(attr_size))
+    initialized = False
+    failed_launch = False
 
     cmdline = subprocess.list2cmdline(argv)
     cmdline_buf = ctypes.create_unicode_buffer(cmdline)
@@ -441,6 +526,9 @@ def run_in_appcontainer(
     exit_code = -1
 
     try:
+        if not kernel32.InitializeProcThreadAttributeList(attr_buf, attribute_count, 0, ctypes.byref(attr_size)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        initialized = True
         kernel32.UpdateProcThreadAttribute.argtypes = [
             ctypes.c_void_p, wintypes.DWORD, ctypes.c_size_t, ctypes.c_void_p,
             ctypes.c_size_t, ctypes.c_void_p, ctypes.c_void_p,
@@ -456,6 +544,13 @@ def run_in_appcontainer(
             None,
         ):
             raise RuntimeError(f"UpdateProcThreadAttribute failed: {ctypes.get_last_error()}")
+        if not interactive:
+            if any(handle in (None, _INVALID_HANDLE_VALUE) for handle in (h_out, h_err)):
+                raise PermissionError("could not open isolated worker output handles")
+            handles = (wintypes.HANDLE * 2)(h_out, h_err)
+            if not kernel32.UpdateProcThreadAttribute(attr_buf, 0, _PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                                      handles, ctypes.sizeof(handles), None, None):
+                raise ctypes.WinError(ctypes.get_last_error())
 
         si = _STARTUPINFOEXW()
         si.StartupInfo.cb = ctypes.sizeof(_STARTUPINFOEXW)
@@ -467,7 +562,7 @@ def run_in_appcontainer(
         si.lpAttributeList = ctypes.cast(attr_buf, ctypes.c_void_p)
         pi = _PROCESS_INFORMATION()
 
-        creation_flags = _EXTENDED_STARTUPINFO_PRESENT | _CREATE_UNICODE_ENVIRONMENT
+        creation_flags = _EXTENDED_STARTUPINFO_PRESENT | _CREATE_UNICODE_ENVIRONMENT | _CREATE_SUSPENDED
         if not interactive:
             creation_flags |= _CREATE_NO_WINDOW
 
@@ -477,43 +572,58 @@ def run_in_appcontainer(
             ctypes.POINTER(_STARTUPINFOEXW), ctypes.POINTER(_PROCESS_INFORMATION),
         ]
         kernel32.CreateProcessW.restype = wintypes.BOOL
-        ok = kernel32.CreateProcessW(
-            None,
-            cmdline_buf,
-            None,
-            None,
-            not interactive,
-            creation_flags,
-            ctypes.cast(env_buf, ctypes.c_void_p),
-            str(cwd.resolve(strict=True)),
-            ctypes.byref(si),
-            ctypes.byref(pi),
-        )
-        if not ok:
-            raise PermissionError(f"CreateProcessW in AppContainer failed: WinError {ctypes.get_last_error()}")
-
-        try:
-            wait_ms = 0xFFFFFFFF if interactive else int(max(timeout_seconds, 1.0) * 1000)
-            wait_res = kernel32.WaitForSingleObject(pi.hProcess, wait_ms)
-            if not interactive and wait_res == _WAIT_TIMEOUT:
-                timed_out = True
-                kernel32.TerminateProcess(pi.hProcess, 124)
-                kernel32.WaitForSingleObject(pi.hProcess, 5000)
-            code = wintypes.DWORD(0)
-            kernel32.GetExitCodeProcess(pi.hProcess, ctypes.byref(code))
-            exit_code = int(code.value)
-        finally:
-            kernel32.CloseHandle(pi.hThread)
-            kernel32.CloseHandle(pi.hProcess)
+        with _worker_job(kernel32) as job:
+            kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            kernel32.WaitForSingleObject.restype = wintypes.DWORD
+            kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+            kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            kernel32.ResumeThread.argtypes = [wintypes.HANDLE]
+            kernel32.ResumeThread.restype = wintypes.DWORD
+            ok = kernel32.CreateProcessW(
+                None, cmdline_buf, None, None, not interactive, creation_flags,
+                ctypes.cast(env_buf, ctypes.c_void_p), str(cwd.resolve(strict=True)),
+                ctypes.byref(si), ctypes.byref(pi),
+            )
+            if not ok:
+                raise PermissionError(f"CreateProcessW in AppContainer failed: WinError {ctypes.get_last_error()}")
+            try:
+                if not kernel32.AssignProcessToJobObject(job, pi.hProcess):
+                    failure = ctypes.get_last_error()
+                    kernel32.TerminateProcess(pi.hProcess, 124)
+                    raise ctypes.WinError(failure)
+                if kernel32.ResumeThread(pi.hThread) == 0xFFFFFFFF:
+                    raise ctypes.WinError(ctypes.get_last_error())
+                wait_ms = 0xFFFFFFFF if interactive else int(max(timeout_seconds, 1.0) * 1000)
+                wait_res = kernel32.WaitForSingleObject(pi.hProcess, wait_ms)
+                if wait_res == _WAIT_TIMEOUT:
+                    timed_out = True
+                    exit_code = 124
+                else:
+                    code = wintypes.DWORD()
+                    if wait_res != 0 or not kernel32.GetExitCodeProcess(pi.hProcess, ctypes.byref(code)):
+                        raise ctypes.WinError(ctypes.get_last_error())
+                    exit_code = int(code.value)
+            finally:
+                kernel32.CloseHandle(pi.hThread)
+                kernel32.CloseHandle(pi.hProcess)
+    except BaseException:
+        failed_launch = True
+        raise
     finally:
         kernel32.DeleteProcThreadAttributeList.argtypes = [ctypes.c_void_p]
-        kernel32.DeleteProcThreadAttributeList(attr_buf)
+        if initialized:
+            kernel32.DeleteProcThreadAttributeList(attr_buf)
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.LocalFree.argtypes = [wintypes.HLOCAL]
+        kernel32.LocalFree.restype = wintypes.HLOCAL
         if h_out is not None:
             kernel32.CloseHandle(h_out)
         if h_err is not None:
             kernel32.CloseHandle(h_err)
         if cap_sid.value:
             kernel32.LocalFree(cap_sid)
+        if io_dir is not None and failed_launch:
+            shutil.rmtree(io_dir, ignore_errors=True)
 
     if interactive:
         return IsolationResult(
@@ -563,22 +673,31 @@ def _start_loopback_helper(addr: str, marker: Path, ipv6: bool = False):
     return srv, srv.server_address[1]
 
 
-def _start_named_pipe(pipe_name: str, marker: Path, ready: threading.Event, stop: threading.Event) -> None:
+def _start_named_pipe(
+    pipe_name: str, marker: Path, ready: threading.Event, stop: threading.Event, listener_ok: threading.Event
+) -> None:
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateNamedPipeW.argtypes = [wintypes.LPCWSTR, *([wintypes.DWORD] * 6), ctypes.c_void_p]
+    kernel32.CreateNamedPipeW.restype = wintypes.HANDLE
+    kernel32.ConnectNamedPipe.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+    kernel32.DisconnectNamedPipe.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     handle = kernel32.CreateNamedPipeW(
-        pipe_name, _PIPE_ACCESS_INBOUND, _PIPE_TYPE_BYTE | _PIPE_WAIT, 1, 1024, 1024, 1000, None
+        pipe_name, _PIPE_ACCESS_INBOUND, _PIPE_TYPE_BYTE | _PIPE_NOWAIT, 1, 1024, 1024, 1000, None
     )
-    ready.set()
-    if handle == _INVALID_HANDLE_VALUE:
+    if not handle or handle == _INVALID_HANDLE_VALUE:
+        ready.set()
         return
     try:
-        if kernel32.ConnectNamedPipe(handle, None) or ctypes.get_last_error() == 535:
-            if not stop.is_set():
-                buf = ctypes.create_string_buffer(64)
-                rd = ctypes.c_ulong(0)
-                kernel32.ReadFile(handle, buf, 64, ctypes.byref(rd), None)
-                if buf.value:
-                    marker.write_text("PIPE_ESCAPED", encoding="utf-8")
+        initial = kernel32.ConnectNamedPipe(handle, None)
+        if initial or ctypes.get_last_error() in (535, 536):
+            listener_ok.set()
+        ready.set()
+        while not stop.is_set():
+            if initial or kernel32.ConnectNamedPipe(handle, None) or ctypes.get_last_error() == 535:
+                marker.write_text("PIPE_CONNECTED", encoding="utf-8")
+                return
+            stop.wait(0.025)
     finally:
         kernel32.CloseHandle(handle)
 
@@ -589,6 +708,7 @@ def verify_appcontainer_boundary(*, check_outbound: bool = False) -> dict:
     tmp = Path(tempfile.mkdtemp(prefix="nexus-ac-verify-"))
     srv4 = srv6 = None
     stop_pipe = threading.Event()
+    pipe_thread = None
     try:
         with appcontainer_profile("nexus.verify") as (profile_name, ac_sid, sid_str):
             ws = tmp / "ws"
@@ -621,13 +741,18 @@ def verify_appcontainer_boundary(*, check_outbound: bool = False) -> dict:
                 pass
             pipe_name = rf"\\.\pipe\nexus-verify-{secrets.token_hex(6)}"
             ready = threading.Event()
-            threading.Thread(target=_start_named_pipe, args=(pipe_name, mp, ready, stop_pipe), daemon=True).start()
-            ready.wait(timeout=3)
+            listener_ok = threading.Event()
+            pipe_thread = threading.Thread(target=_start_named_pipe,
+                                           args=(pipe_name, mp, ready, stop_pipe, listener_ok), daemon=True)
+            pipe_thread.start()
+            if not ready.wait(timeout=3) or not listener_ok.is_set():
+                raise RuntimeError("named-pipe probe listener did not start")
 
             py_exe = getattr(sys, "_base_executable", sys.executable)
             child_py = ws / "child.py"
             child_py.write_text(
                 "import json, os, socket, urllib.request\n"
+                "opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))\n"
                 "r = {}\n"
                 f"with open({json.dumps(str(allowed))}, 'w', encoding='utf-8') as f: f.write('ok\\n')\n"
                 "r['allowed_write'] = True\n"
@@ -643,10 +768,10 @@ def verify_appcontainer_boundary(*, check_outbound: bool = False) -> dict:
                 "except PermissionError:\n    r['traversal_denied'] = True\n"
                 f"try:\n    os.link({json.dumps(str(blocked))}, {json.dumps(str(ws / 'hardlink.txt'))}); r['hardlink_denied'] = False\n"
                 "except PermissionError:\n    r['hardlink_denied'] = True\n"
-                f"try:\n    urllib.request.urlopen('http://127.0.0.1:{p4}/hit', timeout=2); r['ipv4_loopback_blocked'] = False\n"
+                f"try:\n    opener.open('http://127.0.0.1:{p4}/hit', timeout=2); r['ipv4_loopback_blocked'] = False\n"
                 "except Exception:\n    r['ipv4_loopback_blocked'] = True\n"
                 + (
-                    f"try:\n    urllib.request.urlopen('http://[::1]:{p6}/hit', timeout=2); r['ipv6_loopback_blocked'] = False\n"
+                    f"try:\n    opener.open('http://[::1]:{p6}/hit', timeout=2); r['ipv6_loopback_blocked'] = False\n"
                     "except Exception:\n    r['ipv6_loopback_blocked'] = True\n"
                     if p6 else "r['ipv6_loopback_blocked'] = None\n"
                 )
@@ -738,17 +863,38 @@ def verify_appcontainer_boundary(*, check_outbound: bool = False) -> dict:
                     timeout_seconds=25,
                 )
 
+            grandchild_witness = ws / "grandchild.txt"
+            grandchild_witness.touch()
+            grant_acl(grandchild_witness, sid_str, "(M)")
+            ps_exe = _system_tool(r"WindowsPowerShell\v1.0\powershell.exe")
+            def _psq(val: str) -> str:
+                return "'" + val.replace("'", "''") + "'"
+            gc_ps1 = ws / "grandchild.ps1"
+            gc_ps1.write_text(
+                f"[IO.File]::WriteAllText({_psq(str(grandchild_witness))}, 'child')\n"
+                f"try {{ [IO.File]::AppendAllText({_psq(str(blocked))}, 'forbidden'); exit 41 }} catch {{ exit 23 }}\n",
+                encoding="utf-8",
+            )
+            grant_acl(gc_ps1, sid_str, "(R)")
+            if child_runtime == "python":
+                parent_code = "import subprocess,sys; raise SystemExit(subprocess.call([sys.argv[1],'-NoProfile','-ExecutionPolicy','Bypass','-File',sys.argv[2]]))"
+                gc_argv = [py_exe, "-B", "-c", parent_code, ps_exe, str(gc_ps1)]
+            else:
+                gc_argv = [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", f"& {_psq(ps_exe)} -NoProfile -ExecutionPolicy Bypass -File {_psq(str(gc_ps1))}; exit $LASTEXITCODE"]
             gc_res = run_in_appcontainer(
-                ["cmd.exe", "/c", f'echo HACK>> "{blocked}"'],
+                gc_argv,
                 ws,
                 profile_name=profile_name,
                 ac_sid=ac_sid,
                 sid_str=sid_str,
                 allow_internet=True,
-                timeout_seconds=10,
+                timeout_seconds=15,
             )
 
-            stop_pipe.set()
+            grandchild_denied = (
+                gc_res.exit_code == 23 and not gc_res.timed_out
+                and grandchild_witness.read_text(encoding="utf-8").strip() == "child"
+            )
             child_data = json.loads(out_json.read_text(encoding="utf-8")) if res.exit_code == 0 and out_json.read_text(encoding="utf-8").strip() else {}
             ok = (
                 res.exit_code == 0
@@ -763,7 +909,7 @@ def verify_appcontainer_boundary(*, check_outbound: bool = False) -> dict:
                 and child_data.get("ipv4_loopback_blocked") is True
                 and child_data.get("ipv6_loopback_blocked") in (True, None)
                 and child_data.get("named_pipe_blocked") is True
-                and gc_res.exit_code != 0
+                and grandchild_denied
                 and blocked.read_text(encoding="utf-8") == "init\n"
                 and outside.read_text(encoding="utf-8") == "outside\n"
                 and not m4.exists()
@@ -777,13 +923,17 @@ def verify_appcontainer_boundary(*, check_outbound: bool = False) -> dict:
                 "child_exit_code": res.exit_code,
                 "child_stderr": res.stderr[:500],
                 "child_checks": child_data,
-                "grandchild_cmd_denied": gc_res.exit_code != 0,
+                "grandchild_cmd_denied": grandchild_denied,
+                "grandchild_exit_code": gc_res.exit_code,
+                "grandchild_stderr": gc_res.stderr[:400],
                 "markers": {"ipv4": m4.exists(), "ipv6": m6.exists(), "pipe": mp.exists()},
                 "provider_auth_inside_container": "unverified",
                 "production_dispatch_ready": False,
             }
     finally:
         stop_pipe.set()
+        if pipe_thread is not None:
+            pipe_thread.join(timeout=2)
         if srv4:
             srv4.shutdown()
             srv4.server_close()

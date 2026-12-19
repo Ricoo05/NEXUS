@@ -14,6 +14,8 @@ from .redaction import redact_text
 VALID_PROVIDERS = {"claude", "codex", "antigravity"}
 VALID_ORIGINS = ("codex", "antigravity", "claude", "local")
 VALID_TASK_STATUSES = {"planned", "ready", "leased", "running", "review", "done", "blocked", "cancelled"}
+THREAD_MODES = {"council", "parallel_split", "failover", "single"}
+MESSAGE_STATUSES = {"queued", "running", "done", "failed"}
 VALID_PROVIDER_STATES = {
     "unknown",
     "available",
@@ -314,12 +316,115 @@ class Store:
                     detail TEXT NOT NULL
                 )"""
             )
+            db.execute("""CREATE TABLE IF NOT EXISTS nexus_threads (
+                id TEXT PRIMARY KEY, project_id TEXT NOT NULL, title TEXT NOT NULL,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL, last_mode TEXT
+            )""")
+            db.execute("""CREATE TABLE IF NOT EXISTS nexus_messages (
+                id TEXT PRIMARY KEY, thread_id TEXT NOT NULL REFERENCES nexus_threads(id),
+                payload TEXT NOT NULL
+            )""")
+            db.execute("CREATE INDEX IF NOT EXISTS nexus_messages_thread ON nexus_messages(thread_id)")
+            db.execute("""CREATE TABLE IF NOT EXISTS nexus_message_events (
+                message_id TEXT NOT NULL REFERENCES nexus_messages(id), seq INTEGER NOT NULL,
+                payload TEXT NOT NULL, PRIMARY KEY (message_id, seq)
+            )""")
             db.commit()
 
     def connect(self) -> sqlite3.Connection:
         db = sqlite3.connect(str(self.path), timeout=5)
         db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys=ON")
         return db
+
+    _THREAD_SELECT = """SELECT t.*, (SELECT COUNT(*) FROM nexus_messages m
+        WHERE m.thread_id = t.id) AS message_count FROM nexus_threads t"""
+
+    def create_thread(self, project_id: str, title: str | None = None) -> dict[str, Any]:
+        thread_id = "thr_" + secrets.token_hex(12)
+        now = self._thread_timestamp()
+        with closing(self.connect()) as db, db:
+            db.execute("INSERT INTO nexus_threads VALUES (?, ?, ?, ?, ?, NULL)",
+                       (thread_id, project_id, redact_text(title or "New thread"), now, now))
+        return self.get_thread(thread_id)
+
+    @staticmethod
+    def _thread_timestamp() -> str:
+        return datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+    def list_threads(self, project_id: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        limit = max(0, min(limit, 500))
+        where = " WHERE t.project_id = ?" if project_id is not None else ""
+        params = (project_id, limit) if project_id is not None else (limit,)
+        with closing(self.connect()) as db:
+            rows = db.execute(self._THREAD_SELECT + where + " ORDER BY t.updated_at DESC, t.rowid DESC LIMIT ?", params)
+            return [dict(row) for row in rows]
+
+    def get_thread(self, thread_id: str) -> dict[str, Any] | None:
+        with closing(self.connect()) as db:
+            row = db.execute(self._THREAD_SELECT + " WHERE t.id = ?", (thread_id,)).fetchone()
+            return dict(row) if row is not None else None
+
+    def list_messages(self, thread_id: str) -> list[dict[str, Any]]:
+        with closing(self.connect()) as db:
+            rows = db.execute("SELECT payload FROM nexus_messages WHERE thread_id = ? ORDER BY rowid", (thread_id,))
+            return [json.loads(row["payload"]) for row in rows]
+
+    def get_message(self, message_id: str) -> dict[str, Any] | None:
+        with closing(self.connect()) as db:
+            row = db.execute("SELECT payload FROM nexus_messages WHERE id = ?", (message_id,)).fetchone()
+            return json.loads(row["payload"]) if row is not None else None
+
+    @classmethod
+    def _thread_json(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return redact_text(value)
+        if isinstance(value, list):
+            return [cls._thread_json(item) for item in value]
+        if isinstance(value, dict):
+            return {key: cls._thread_json(item) for key, item in value.items()}
+        return value
+
+    def save_message(self, message: dict[str, Any]) -> None:
+        message_id, thread_id = message["id"], message["thread_id"]
+        if message["mode"] not in THREAD_MODES or message["status"] not in MESSAGE_STATUSES:
+            raise ValueError("invalid thread message mode or status")
+        payload = json.dumps(self._thread_json(message), ensure_ascii=False, allow_nan=False)
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if not db.execute("SELECT 1 FROM nexus_threads WHERE id = ?", (thread_id,)).fetchone():
+                raise KeyError(thread_id)
+            prior = db.execute("SELECT thread_id, payload FROM nexus_messages WHERE id = ?", (message_id,)).fetchone()
+            if prior is None:
+                db.execute("INSERT INTO nexus_messages VALUES (?, ?, ?)", (message_id, thread_id, payload))
+            else:
+                if prior["thread_id"] != thread_id:
+                    raise ValueError("cannot move a message to a different thread")
+                db.execute("UPDATE nexus_messages SET payload = ? WHERE id = ?", (payload, message_id))
+            db.execute("""UPDATE nexus_threads SET updated_at = ?, last_mode =
+                (SELECT json_extract(payload, '$.mode') FROM nexus_messages
+                WHERE thread_id = ? ORDER BY rowid DESC LIMIT 1) WHERE id = ?""",
+                       (self._thread_timestamp(), thread_id, thread_id))
+
+    def append_event(self, message_id: str, event: dict[str, Any]) -> int:
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT thread_id, payload FROM nexus_messages WHERE id = ?", (message_id,)).fetchone()
+            if row is None:
+                raise KeyError(message_id)
+            seq = db.execute("SELECT COALESCE(MAX(seq), 0) + 1 FROM nexus_message_events WHERE message_id = ?",
+                             (message_id,)).fetchone()[0]
+            payload = self._thread_json({**event, "message_id": message_id, "thread_id": row["thread_id"],
+                                         "simulated": json.loads(row["payload"])["simulated"], "seq": seq})
+            db.execute("INSERT INTO nexus_message_events VALUES (?, ?, ?)",
+                       (message_id, seq, json.dumps(payload, ensure_ascii=False, allow_nan=False)))
+            return seq
+
+    def list_message_events(self, message_id: str, after_seq: int = 0) -> list[dict[str, Any]]:
+        with closing(self.connect()) as db:
+            rows = db.execute("SELECT payload FROM nexus_message_events WHERE message_id = ? AND seq > ? ORDER BY seq",
+                              (message_id, after_seq))
+            return [json.loads(row["payload"]) for row in rows]
 
     def _decode_task(self, row: sqlite3.Row) -> dict[str, Any]:
         item = dict(row)
@@ -1157,3 +1262,39 @@ class Store:
         with closing(self.connect()) as db:
             rows = db.execute("SELECT * FROM audit_log ORDER BY id DESC LIMIT ?", (max(1, min(int(limit), 500)),)).fetchall()
         return [dict(r) for r in rows]
+
+
+
+class StoreThreadStore:
+    """ThreadStore adapter (CONTRACT.md section 5) backed by SQLite WAL Store.
+
+    Kept separate from Store so `list_events(message_id, after_seq)` never collides
+    with legacy `Store.list_events(after_id, limit, ...)`.
+    """
+
+    def __init__(self, store: Store):
+        self._store = store
+
+    def create_thread(self, project_id: str, title: str | None = None) -> dict[str, Any]:
+        return self._store.create_thread(project_id, title)
+
+    def list_threads(self, project_id: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        return self._store.list_threads(project_id=project_id, limit=limit)
+
+    def get_thread(self, thread_id: str) -> dict[str, Any] | None:
+        return self._store.get_thread(thread_id)
+
+    def list_messages(self, thread_id: str) -> list[dict[str, Any]]:
+        return self._store.list_messages(thread_id)
+
+    def get_message(self, message_id: str) -> dict[str, Any] | None:
+        return self._store.get_message(message_id)
+
+    def save_message(self, message: dict[str, Any]) -> None:
+        self._store.save_message(message)
+
+    def append_event(self, message_id: str, event: dict[str, Any]) -> int:
+        return self._store.append_event(message_id, event)
+
+    def list_events(self, message_id: str, after_seq: int = 0) -> list[dict[str, Any]]:
+        return self._store.list_message_events(message_id, after_seq=after_seq)

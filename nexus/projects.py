@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .config import load_config
 from .redaction import redact_text
 from .store import VALID_ORIGINS, Store
 
@@ -113,17 +114,30 @@ def default_workspace_roots() -> list[tuple[str, str]]:
     roots: list[tuple[str, str]] = []
     if os.name == "nt":
         roots.append((str(Path.home() / "Documents" / "Codex"), "codex"))
-    roots.append((str(repo_root()), "local"))
+    checkout = repo_root()
+    roots.append((str(_resolve_worktree_main(checkout) or checkout), "local"))
     return roots
 
 
 def declared_workspace_roots(env: dict[str, str] | None = None) -> list[tuple[str, str, str, str]]:
     """``(path_key, path, origin, source)`` for the roots declared by env (authoritative) or by defaults."""
     environ = os.environ if env is None else env
-    env_roots = parse_workspace_roots(environ.get(WORKSPACE_ROOTS_ENV_VAR))
-    source = "env" if env_roots else "default"
-    chosen = env_roots or default_workspace_roots()
+    if WORKSPACE_ROOTS_ENV_VAR in environ:
+        source, chosen = "env", parse_workspace_roots(environ[WORKSPACE_ROOTS_ENV_VAR])
+    else:
+        configured = load_config(environ).workspace_roots
+        source = "config" if configured is not None else "default"
+        chosen = default_workspace_roots() if configured is None else [
+            item for entry in configured for item in _configured_root(entry)
+        ]
     return [(path_key(p), p, o, source) for p, o in chosen]
+
+
+def _configured_root(entry: str) -> list[tuple[str, str]]:
+    origin, separator, path = entry.partition("=")
+    if separator and origin.lower() in VALID_ORIGINS:
+        return [(path, origin.lower())]
+    return [(entry, infer_origin(entry))]
 
 
 def validate_root_path(path: str) -> Path:
@@ -175,10 +189,12 @@ def _git_dir_for(root: Path) -> tuple[Path | None, Path | None, bool]:
                 gd = gd if gd.is_absolute() else (root / gd)
                 gd = Path(os.path.normpath(str(gd)))
                 common = gd
+                if not gd.is_dir():
+                    return None, None, False
                 cd = _read_text(gd / "commondir", 1024).strip()
                 if cd:
                     common = Path(os.path.normpath(str(gd / cd)))
-                return gd, common, True
+                return gd, common, bool(cd)
     except OSError:
         pass
     return None, None, False
@@ -229,7 +245,10 @@ def _list_worktrees(common_dir: Path, main_root: Path) -> list[dict[str, Any]]:
         gitdir_file = _read_text(entry / "gitdir", 2048).strip()
         if not gitdir_file:
             continue
-        wt_path = Path(gitdir_file).parent  # gitdir points at <worktree>/.git
+        pointer = Path(gitdir_file)
+        if not pointer.is_absolute():
+            pointer = entry / pointer
+        wt_path = pointer.resolve().parent
         items.append(
             {"path": str(wt_path), "branch": _read_branch(entry), "is_main": False, "exists": wt_path.is_dir()}
         )
@@ -459,12 +478,13 @@ def _prune_weak(candidates: list[_Candidate]) -> list[_Candidate]:
     return out
 
 
-def _resolve_worktree_main(cand: _Candidate) -> Path | None:
-    git_dir, common, linked = _git_dir_for(cand.path)
+def _resolve_worktree_main(path: Path) -> Path | None:
+    _, common, linked = _git_dir_for(path)
     if not linked or common is None or common.name.lower() != ".git":
         return None
     main = common.parent
-    return main if main.is_dir() else None
+    # A bare repository or stale worktree record has no primary checkout.
+    return main if (main / ".git" / "HEAD").is_file() else None
 
 
 def _manifest_for(root: Path, origin: str, *, probe_dirty: bool, linked_from: Path | None = None) -> dict[str, Any]:
@@ -509,9 +529,24 @@ def _manifest_for(root: Path, origin: str, *, probe_dirty: bool, linked_from: Pa
         "markers": markers,
         "summary": detect_summary(root, names),
         "worktrees": worktrees,
-        "is_self": path_key(root) == path_key(repo_root()),
+        "is_self": path_key(root) == path_key(_resolve_worktree_main(repo_root()) or repo_root()),
         "last_modified": last_modified,
     }
+
+
+def _is_orphan_worktree_dir(path: Path) -> bool:
+    """Return True if path sits inside a `<repo>-worktrees/` sibling dir of a real Git repo without its own .git dir."""
+    parent = path.parent
+    suffix = "-worktrees"
+    if not parent.name.lower().endswith(suffix):
+        return False
+    base_name = parent.name[: -len(suffix)]
+    if not base_name:
+        return False
+    main_repo = parent.parent / base_name
+    if not (main_repo / ".git" / "HEAD").is_file():
+        return False
+    return not (path / ".git").exists()
 
 
 def scan_root(root: Path, origin: str, limits: ScanLimits | None = None) -> ScanResult:
@@ -525,8 +560,13 @@ def scan_root(root: Path, origin: str, limits: ScanLimits | None = None) -> Scan
     by_key: dict[str, Path] = {}
     for c in cands:
         if c.tier == "worktree":
-            main = _resolve_worktree_main(c)
+            git_dir, _, linked = _git_dir_for(c.path)
+            main = _resolve_worktree_main(c.path) if linked else None
+            if git_dir is None or (linked and main is None):
+                continue
             target = main if main is not None else c.path
+        elif not c.has_git and _is_orphan_worktree_dir(c.path):
+            continue
         else:
             target = c.path
         by_key.setdefault(path_key(target), target)

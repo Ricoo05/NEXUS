@@ -7,6 +7,8 @@ or hidden chain-of-thought reasoning.
 from __future__ import annotations
 
 from pathlib import Path
+import os
+import re
 import subprocess
 import threading
 from typing import Any
@@ -37,33 +39,33 @@ def evaluate_quota_threshold(
     return "normal"
 
 
-def _safe_git_snapshot(worktree: str | None) -> tuple[list[str], str]:
-    """Read modified files and bounded unified diff from a task worktree without modifying it."""
+def _safe_git_snapshot(worktree: str | None, base_sha: str | None = None) -> tuple[list[str], str, str | None]:
+    """Read the task's current Git checkpoint and include both committed and staged edits."""
     if not worktree:
-        return [], ""
+        return [], "", None
     wt = Path(worktree)
     if not wt.exists() or not (wt / ".git").exists():
-        return [], ""
-    status = subprocess.run(
-        ["git", "status", "--porcelain=v1"],
-        cwd=str(wt),
-        stdin=subprocess.DEVNULL,
-        text=True,
-        capture_output=True,
-        timeout=5,
-        check=False,
-    )
-    files = [line[3:].strip() for line in status.stdout.splitlines() if len(line) >= 4]
-    diff = subprocess.run(
-        ["git", "diff", "--no-color"],
-        cwd=str(wt),
-        stdin=subprocess.DEVNULL,
-        text=True,
-        capture_output=True,
-        timeout=5,
-        check=False,
-    )
-    return files, diff.stdout[:12000] if diff.returncode == 0 else ""
+        return [], "", None
+    # Disable optional index writes and external diff/fsmonitor helpers on the host.
+    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    def git(*args: str) -> str:
+        try:
+            result = subprocess.run(
+                ["git", "-c", "core.fsmonitor=false", *args], cwd=wt, env=env,
+                stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace",
+                capture_output=True, timeout=5, check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+        return result.stdout if result.returncode == 0 else ""
+
+    sha = git("rev-parse", "--verify", "HEAD").strip()
+    base = base_sha if base_sha and re.fullmatch(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}", base_sha) else "HEAD"
+    files = git("diff", "--name-only", "--no-ext-diff", "--no-textconv", "--no-renames", "-z", base, "--")
+    files += git("ls-files", "--others", "--exclude-standard", "-z", "--")
+    diff = git("diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", base, "--")
+    return sorted(set(files.rstrip("\0").split("\0")) - {""}), diff[:12000], sha or None
 
 
 class FailoverController:
@@ -289,7 +291,7 @@ class FailoverController:
         known_errors: str = "",
     ) -> dict[str, Any]:
         """Build a bounded, secret-redacted cross-provider handoff package + durable checkpoint."""
-        modified_files, git_diff = _safe_git_snapshot(task.get("worktree"))
+        modified_files, git_diff, head_sha = _safe_git_snapshot(task.get("worktree"), task.get("base_sha"))
         mem_items = self.store.list_memory(project_id=task["project_id"])[:5]
         context_packet = {
             "project_id": task["project_id"],
@@ -298,6 +300,7 @@ class FailoverController:
             "allowed_paths": task["allowed_paths"],
             "dependencies": task["dependencies"],
             "routing_reason": task.get("routing_reason", ""),
+            "git_checkpoint": {"base_sha": task.get("base_sha"), "head_sha": head_sha, "branch": task.get("branch")},
             "relevant_memory": [{"title": m["title"], "category": m["category"]} for m in mem_items],
             "note": "Observable engineering artifacts only; no hidden model reasoning or credentials.",
             "shared_project_context": build_context_packet(

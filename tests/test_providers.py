@@ -6,8 +6,9 @@ from nexus.providers import discover
 
 
 class DiscoveryTests(TestCase):
+    @mock.patch("nexus.providers.codex_search_roots", return_value=[])
     @mock.patch("nexus.providers.shutil.which", return_value=None)
-    def test_missing_is_unknown_and_does_not_run(self, _):
+    def test_missing_is_unknown_and_does_not_run(self, *_):
         with mock.patch("nexus.providers.subprocess.run") as run:
             result = discover("codex")
         self.assertFalse(result["installed"])

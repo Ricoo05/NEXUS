@@ -18,6 +18,7 @@ import shutil
 import sys
 from typing import Any
 
+from .config import ProviderExecutionMode, load_config
 from .providers import (
     CLAUDE_SUBSCRIPTION_AUTH_METHOD,
     SUPPORTED_PROVIDERS,
@@ -42,16 +43,36 @@ def _resolve_executable(
     local_tools: Path | None = None,
     executable: str | None = None,
 ) -> str:
+    if provider not in SUPPORTED_PROVIDERS:
+        raise ValueError(f"unknown provider: {provider}")
     if executable:
         return executable
+    config = load_config()
+    if provider in config.executables:
+        return str(config.executables[provider])
     if provider == "codex":
         return find_codex_executable() or "codex"
     if provider == "antigravity":
-        candidate = (local_tools / "agy.exe") if local_tools is not None else None
-        return str(candidate) if candidate is not None and candidate.is_file() else (shutil.which("agy") or "agy.exe")
+        for directory in _tool_directories(local_tools or config.tools_dir):
+            candidate = directory / "agy.exe"
+            if candidate.is_file():
+                return str(candidate)
+        return shutil.which("agy") or "agy.exe"
     if provider == "claude":
         return find_claude_executable() or "claude"
-    raise ValueError(f"unknown provider: {provider}")
+
+
+def _tool_directories(configured: Path | None) -> list[Path]:
+    from .projects import _resolve_worktree_main
+
+    if configured is not None:
+        return [configured]
+    checkout = Path(__file__).resolve().parents[1]
+    primary = _resolve_worktree_main(checkout) or checkout
+    directories = [checkout / ".nexus/runtime/tools", primary / ".nexus/runtime/tools"]
+    if local := os.environ.get("LOCALAPPDATA"):
+        directories.append(Path(local) / "agy" / "bin")
+    return directories
 
 
 
@@ -118,13 +139,23 @@ def _classify_auth_result(exit_code: int, stdout: str, stderr: str, provider: st
     output = (stdout + "\n" + stderr).casefold()
     if "not logged in" in output or "not signed in" in output:
         return "signed_out"
-    if exit_code == 0 and ("logged in" in output or "signed in" in output):
+    if exit_code == 0 and (
+        (provider == "codex" and "logged in using chatgpt" in output)
+        or (provider == "antigravity" and "signed in as " in output and "(google oauth)" in output)
+        or (provider is None and ("logged in" in output or "signed in" in output))
+    ):
         return "signed_in"
+    if exit_code == 0 and ("logged in" in output or "signed in" in output):
+        return "unsupported_auth_method"
     return "unknown"
 
 
 def _prepare_profile_dir(provider: str, profile_root: Path, sid_str: str) -> tuple[Path, list[str]]:
-    profile_dir = (profile_root / provider).resolve()
+    root = profile_root.resolve()
+    target = root / provider
+    profile_dir = target.resolve()
+    if profile_dir != target:
+        raise PermissionError("isolated profile path must not redirect")
     profile_dir.mkdir(parents=True, exist_ok=True)
     harden_directory_acl(profile_dir, sid_str, grant="(OI)(CI)(M)")
     # Create isolated subdirs so build_worker_env points APPDATA/LOCALAPPDATA/TEMP inside profile_dir.
@@ -142,6 +173,9 @@ def probe_isolated_auth(
     grant_local_exe_rx: bool = False,
 ) -> dict[str, Any]:
     """Check login status inside a persistent hardened AppContainer without copying host creds."""
+    if load_config().execution_mode != ProviderExecutionMode.LOCAL_CLI:
+        return {"provider": provider, "authentication": "unknown", "error": "local_cli mode required",
+                "credentials_copied": False}
     exe = _resolve_executable(provider, local_tools=local_tools, executable=executable)
     exe_path = Path(exe)
     if not exe_path.is_file():
@@ -191,10 +225,12 @@ def probe_isolated_auth(
                 "credentials_copied": False,
             }
         extra: dict[str, Any] = {}
-        if provider == "claude":
+        if res.timed_out:
+            auth = "unknown"
+        elif provider == "claude":
             auth, extra = classify_claude_auth(res.exit_code, res.stdout)
         else:
-            auth = _classify_auth_result(res.exit_code, res.stdout, res.stderr)
+            auth = _classify_auth_result(res.exit_code, res.stdout, res.stderr, provider)
         report = {
             "provider": provider,
             "profile_name": profile_name,
@@ -219,6 +255,8 @@ def launch_isolated_login(
     grant_local_exe_rx: bool = False,
 ) -> int:
     """Launch official interactive provider sign-in directly inside the hardened AppContainer."""
+    if load_config().execution_mode != ProviderExecutionMode.LOCAL_CLI:
+        raise PermissionError("local_cli mode required for isolated sign-in")
     exe = _resolve_executable(provider, local_tools=local_tools, executable=executable)
     exe_path = Path(exe)
     if not exe_path.is_file():
