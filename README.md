@@ -147,6 +147,8 @@ pnpm typecheck; pnpm test; pnpm build   # tests mock WebGL, so they pass without
 
 ```powershell
 # Backend, isolation, failover, worker, parser, security, and live HTTP API tests
+# (test-only deps: httpx for FastAPI's TestClient, pytest optional)
+python -m pip install -r requirements-dev.txt
 python -m unittest discover -s tests -v
 
 # Zero-model-call deterministic scheduler benchmark

@@ -81,7 +81,9 @@ try {
   if ($ForceBuild -or -not (Test-Path -LiteralPath (Join-Path $P.Dist 'index.html'))) {
     Write-Host 'Building the Command Matrix UI (first run only)...' -ForegroundColor Cyan
     try { Build-NexusFrontend -Paths $P } catch {
-      Show-NexusError -Message "The frontend is not built and could not be built automatically.`n`n$($_.Exception.Message)`n`nRun once: cd frontend; pnpm install; pnpm build"
+      Show-NexusError -Message ("The frontend is not built and could not be built automatically.`n`n$($_.Exception.Message)`n`n" +
+        "Run once in the repo:  cd frontend; pnpm install --frozen-lockfile; pnpm build`n" +
+        "(no pnpm? use:  npm exec --yes --package=pnpm@11 -- pnpm install --frozen-lockfile, then the same with `"build`")")
       exit 4
     }
   }

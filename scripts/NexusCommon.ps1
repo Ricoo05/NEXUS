@@ -68,6 +68,34 @@ function Invoke-NexusNative {
   [pscustomobject]@{ ExitCode = $code; Output = (@($lines) -join "`n") }
 }
 
+# Run a Windows PowerShell script that may leave a background process behind (Start-NEXUS.ps1), waiting for
+# that script's own process only. Output goes to files, never a pipe a grandchild could inherit and hold open.
+# Returns @{ ExitCode; Output }.
+function Invoke-NexusLauncher {
+  param(
+    [Parameter(Mandatory = $true)][string[]]$Arguments,
+    [Parameter(Mandatory = $true)][string]$WorkingDirectory,
+    [Parameter(Mandatory = $true)][string]$LogDir,
+    [int]$TimeoutSeconds = 600
+  )
+  $ps = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe"
+  $out = Join-Path $LogDir 'launcher.out.log'
+  $err = Join-Path $LogDir 'launcher.err.log'
+  # Start-Process joins ArgumentList with spaces in PowerShell 5.1: quote anything with spaces ourselves.
+  $quoted = @($Arguments | ForEach-Object { if ($_ -match '[\s"]') { '"' + ($_ -replace '"', '\"') + '"' } else { $_ } })
+  $proc = Start-Process -FilePath $ps -ArgumentList $quoted -WorkingDirectory $WorkingDirectory -WindowStyle Hidden `
+    -RedirectStandardOutput $out -RedirectStandardError $err -PassThru
+  $null = $proc.Handle   # cache the handle so ExitCode is available after exit (PowerShell 5.1)
+  if (-not $proc.WaitForExit($TimeoutSeconds * 1000)) {
+    try { $proc.Kill() } catch { }
+    return [pscustomobject]@{ ExitCode = -1; Output = "launcher did not exit within $TimeoutSeconds s" }
+  }
+  $text = @(
+    (Get-Content -LiteralPath $out -Raw -ErrorAction SilentlyContinue),
+    (Get-Content -LiteralPath $err -Raw -ErrorAction SilentlyContinue)) | Where-Object { $_ }
+  return [pscustomobject]@{ ExitCode = $proc.ExitCode; Output = (($text -join "`n").Trim()) }
+}
+
 function Test-NexusPython {
   param([string]$Python, [string]$RepoRoot)
   try {
@@ -195,25 +223,145 @@ function Open-NexusApp {
   return 'default-browser'
 }
 
-# pnpm resolution: pnpm.cmd/.exe on PATH, else `corepack pnpm`. Returns an array: executable, then fixed args.
-function Resolve-NexusPnpm {
-  foreach ($name in @('pnpm.cmd', 'pnpm.exe')) {
-    $cmd = Get-Command $name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($cmd) { return @($cmd.Source) }
+# ---- frontend package manager ------------------------------------------------------------------------------
+# frontend\pnpm-lock.yaml (lockfile 9.0, pnpm-workspace `allowBuilds`) is written by pnpm 11.
+$script:NexusPnpmSpec = 'pnpm@11'
+$script:NexusFrontendTool = $null   # the tool whose `install` succeeded; reused for typecheck/test/build
+
+# First existing file among $Candidates (empty strings and missing env vars are skipped), else $null.
+function Find-NexusFirstFile {
+  param([string[]]$Candidates = @())
+  foreach ($c in $Candidates) {
+    if ($c -and (Test-Path -LiteralPath $c -PathType Leaf)) { return (Resolve-Path -LiteralPath $c).Path }
   }
-  $corepack = Get-Command 'corepack.cmd' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-  if ($corepack) { return @($corepack.Source, 'pnpm') }
   return $null
 }
 
+# A command on PATH (.exe/.cmd only: never a .ps1 shim, which `&` would run in-process), else $null.
+function Find-NexusCommand {
+  param([Parameter(Mandatory = $true)][string[]]$Names)
+  foreach ($n in $Names) {
+    $cmd = Get-Command $n -CommandType Application -ErrorAction SilentlyContinue |
+      Where-Object { $_.Source -match '(?i)\.(exe|cmd|bat)$' } | Select-Object -First 1
+    if ($cmd) { return $cmd.Source }
+  }
+  return $null
+}
+
+# Folders where Windows Node installers, version managers and global npm/pnpm put their shims.
+function Get-NexusNodeDirs {
+  $dirs = New-Object System.Collections.Generic.List[string]
+  $node = Find-NexusCommand -Names @('node.exe')
+  if ($node) { $dirs.Add((Split-Path -Parent $node)) }
+  foreach ($d in @(
+      $env:PNPM_HOME,
+      $(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'pnpm' }),
+      $(if ($env:APPDATA) { Join-Path $env:APPDATA 'npm' }),
+      $(if ($env:ProgramFiles) { Join-Path $env:ProgramFiles 'nodejs' }),
+      $(if (${env:ProgramFiles(x86)}) { Join-Path ${env:ProgramFiles(x86)} 'nodejs' }),
+      $(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'Programs\nodejs' }),
+      $env:NVM_SYMLINK,
+      $(if ($env:VOLTA_HOME) { Join-Path $env:VOLTA_HOME 'bin' }),
+      $(if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'Volta\bin' }),
+      $(if ($env:USERPROFILE) { Join-Path $env:USERPROFILE 'scoop\shims' }),
+      $(if ($env:ProgramData) { Join-Path $env:ProgramData 'chocolatey\bin' }))) {
+    if ($d -and -not $dirs.Contains($d) -and (Test-Path -LiteralPath $d -PathType Container)) { $dirs.Add($d) }
+  }
+  return $dirs.ToArray()
+}
+
+function Find-NexusNodeTool {
+  param([Parameter(Mandatory = $true)][string]$Name)   # e.g. 'pnpm' -> pnpm.cmd / pnpm.exe
+  $onPath = Find-NexusCommand -Names @("$Name.cmd", "$Name.exe")
+  if ($onPath) { return $onPath }
+  $candidates = foreach ($d in (Get-NexusNodeDirs)) { Join-Path $d "$Name.cmd"; Join-Path $d "$Name.exe" }
+  return (Find-NexusFirstFile -Candidates @($candidates))
+}
+
+# Ordered frontend tools to try. Each: @{ Kind = pnpm|corepack|npm-exec|npm; File; Prefix; NodeDir }.
+#   pnpm      pnpm.cmd/.exe on PATH or in a common Windows Node/pnpm/npm-global folder
+#   corepack  after `corepack enable pnpm` (or `corepack pnpm` when enabling is not permitted)
+#   npm-exec  pnpm 11 fetched by npm (`npm exec --package=pnpm@11 -- pnpm`), honouring pnpm-lock.yaml
+#   npm       plain npm: install without writing package-lock.json, `npm run <script>`
+# Never returns an entry with an empty File.
+function Resolve-NexusFrontendTools {
+  param([switch]$NoCorepackEnable)
+  $tools = New-Object System.Collections.Generic.List[object]
+  $node = Find-NexusNodeTool -Name 'node'
+  $nodeDir = if ($node) { Split-Path -Parent $node } else { '' }
+  $pnpm = Find-NexusNodeTool -Name 'pnpm'
+  if (-not $pnpm) {
+    $corepack = Find-NexusNodeTool -Name 'corepack'
+    if ($corepack) {
+      if (-not $NoCorepackEnable) {
+        $null = Invoke-NexusNative -File $corepack -Arguments @('enable', 'pnpm') -Environment (Get-NexusNodeEnv -NodeDir $nodeDir)
+        $pnpm = Find-NexusNodeTool -Name 'pnpm'
+      }
+      if (-not $pnpm) { $tools.Add([pscustomobject]@{ Kind = 'corepack'; File = $corepack; Prefix = @('pnpm'); NodeDir = $nodeDir }) }
+    }
+  }
+  if ($pnpm) { $tools.Insert(0, [pscustomobject]@{ Kind = 'pnpm'; File = $pnpm; Prefix = @(); NodeDir = $nodeDir }) }
+  $npm = Find-NexusNodeTool -Name 'npm'
+  if ($npm) {
+    $tools.Add([pscustomobject]@{ Kind = 'npm-exec'; File = $npm; Prefix = @('exec', '--yes', "--package=$script:NexusPnpmSpec", '--', 'pnpm'); NodeDir = $nodeDir })
+    $tools.Add([pscustomobject]@{ Kind = 'npm'; File = $npm; Prefix = @(); NodeDir = $nodeDir })
+  }
+  return @($tools | Where-Object { $_.File })
+}
+
+# PATH for a child Node process: node.exe's folder first, so .cmd shims find node even when it is not on PATH.
+function Get-NexusNodeEnv {
+  param([string]$NodeDir = '')
+  if (-not $NodeDir) { return @{} }
+  return @{ PATH = "$NodeDir;$env:PATH" }
+}
+
+function Invoke-NexusFrontendTool {
+  param([Parameter(Mandatory = $true)]$Tool, [Parameter(Mandatory = $true)][string[]]$Arguments, [Parameter(Mandatory = $true)][string]$WorkingDirectory)
+  if (-not $Tool.File) { throw "No executable for frontend tool '$($Tool.Kind)'." }
+  $a = @($Arguments)
+  if ($Tool.Kind -eq 'npm') {
+    # pnpm's verbs mapped onto npm: never write package-lock.json; scripts go through `npm run`.
+    if ($a[0] -eq 'install') { $a = @('install', '--no-package-lock', '--no-audit', '--no-fund') }
+    else { $a = @('run') + $a }
+  }
+  $childEnv = Get-NexusNodeEnv -NodeDir $Tool.NodeDir
+  $childEnv['CI'] = 'true'   # no interactive prompts (e.g. pnpm asking to purge node_modules)
+  return (Invoke-NexusNative -File $Tool.File -Arguments (@($Tool.Prefix) + $a) -WorkingDirectory $WorkingDirectory -Environment $childEnv)
+}
+
+$script:NexusMissingNodeMessage = "Node.js was not found, so the UI cannot be built. Install Node.js LTS from https://nodejs.org (it includes npm), then double-click NEXUS again."
+
+# `install --frozen-lockfile` with the first tool that succeeds; remembers it for later Invoke-NexusPnpm calls.
+# Returns @{ ExitCode; Output; Tool }.
+function Install-NexusFrontendDeps {
+  param([Parameter(Mandatory = $true)][string]$WorkingDirectory)
+  $tools = @(Resolve-NexusFrontendTools)
+  if ($tools.Count -eq 0) { throw $script:NexusMissingNodeMessage }
+  $log = New-Object System.Collections.Generic.List[string]
+  $last = $null
+  foreach ($tool in $tools) {
+    $log.Add("--- $($tool.Kind): $($tool.File) $(@($tool.Prefix) -join ' ') install")
+    $last = Invoke-NexusFrontendTool -Tool $tool -Arguments @('install', '--frozen-lockfile') -WorkingDirectory $WorkingDirectory
+    $log.Add($last.Output)
+    if ($last.ExitCode -eq 0) {
+      $script:NexusFrontendTool = $tool
+      return [pscustomobject]@{ ExitCode = 0; Output = ($log -join "`n"); Tool = $tool }
+    }
+  }
+  return [pscustomobject]@{ ExitCode = $last.ExitCode; Output = ($log -join "`n"); Tool = $null }
+}
+
+# Run a package.json script (or other pnpm verb) with the tool that installed the deps.
 function Invoke-NexusPnpm {
   param([Parameter(Mandatory = $true)][string[]]$Arguments, [Parameter(Mandatory = $true)][string]$WorkingDirectory)
-  $cmd = @(Resolve-NexusPnpm)
-  if ($cmd.Count -eq 0) { throw 'pnpm was not found. Install it once with: npm install -g pnpm   (or: corepack enable)' }
-  $exe = $cmd[0]
-  $fixed = @()
-  if ($cmd.Count -gt 1) { $fixed = $cmd[1..($cmd.Count - 1)] }
-  return (Invoke-NexusNative -File $exe -Arguments ($fixed + $Arguments) -WorkingDirectory $WorkingDirectory)
+  if ($Arguments[0] -eq 'install') { return (Install-NexusFrontendDeps -WorkingDirectory $WorkingDirectory) }
+  $tool = $script:NexusFrontendTool
+  if (-not $tool) {
+    $tool = @(Resolve-NexusFrontendTools) | Select-Object -First 1
+    if (-not $tool) { throw $script:NexusMissingNodeMessage }
+  }
+  return (Invoke-NexusFrontendTool -Tool $tool -Arguments $Arguments -WorkingDirectory $WorkingDirectory)
 }
 
 # Build frontend\dist when it is missing. Logs to .nexus\logs\frontend-build.log.
@@ -221,17 +369,18 @@ function Build-NexusFrontend {
   param([Parameter(Mandatory = $true)]$Paths)
   Initialize-NexusDirs -Paths $Paths
   $log = New-Object System.Collections.Generic.List[string]
-  $install = Invoke-NexusPnpm -Arguments @('install', '--frozen-lockfile') -WorkingDirectory $Paths.Frontend
+  $install = Install-NexusFrontendDeps -WorkingDirectory $Paths.Frontend
   $log.Add($install.Output)
   if ($install.ExitCode -ne 0) {
     Set-Content -LiteralPath $Paths.BuildLog -Value ($log -join "`n")
-    throw "pnpm install failed (exit $($install.ExitCode)); see $($Paths.BuildLog)"
+    throw "Installing the frontend dependencies failed (exit $($install.ExitCode)); see $($Paths.BuildLog)"
   }
   $build = Invoke-NexusPnpm -Arguments @('build') -WorkingDirectory $Paths.Frontend
+  $log.Add("--- $($install.Tool.Kind) build")
   $log.Add($build.Output)
   Set-Content -LiteralPath $Paths.BuildLog -Value ($log -join "`n")
   if ($build.ExitCode -ne 0 -or -not (Test-Path -LiteralPath (Join-Path $Paths.Dist 'index.html'))) {
-    throw "pnpm build failed (exit $($build.ExitCode)); see $($Paths.BuildLog)"
+    throw "The frontend build failed (exit $($build.ExitCode)); see $($Paths.BuildLog)"
   }
 }
 

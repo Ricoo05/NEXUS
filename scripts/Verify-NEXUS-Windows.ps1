@@ -71,17 +71,43 @@ foreach ($v in @('ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'GEMINI_API_KEY', 'GOOGL
 # --- 1. backend tests -------------------------------------------------------------------------------
 $backend = [pscustomobject]@{ Passed = $null; Failed = $null; Skipped = $null; Line = '' }
 if ($SkipTests) { Record 'backend tests' 'SKIP' '(-SkipTests)' } else {
-  Step 'Backend tests (pytest, native Windows)'
+  # The suite is plain unittest: use pytest when installed (requirements-dev.txt), else `unittest discover`.
+  $hasPytest = (Invoke-NexusNative -File $py -Arguments @('-c', 'import pytest') -WorkingDirectory $RepoRoot).ExitCode -eq 0
+  $hasHttpx = (Invoke-NexusNative -File $py -Arguments @('-c', 'import httpx') -WorkingDirectory $RepoRoot).ExitCode -eq 0
+  Step ("Backend tests ({0}, native Windows)" -f $(if ($hasPytest) { 'pytest' } else { 'unittest' }))
+  if (-not $hasHttpx) {
+    Write-Host "httpx is missing (needed by FastAPI's TestClient). Install the test dependencies once:" -ForegroundColor Yellow
+    Write-Host "  & '$py' -m pip install -r '$(Join-Path $RepoRoot 'requirements-dev.txt')'" -ForegroundColor White
+  }
   try {
-    $t = Invoke-NexusNative -File $py -Arguments @('-m', 'pytest', '-q', '-p', 'no:cacheprovider') -WorkingDirectory $RepoRoot -Environment $pyEnv
-    $summary = ($t.Output -split "`n" | Where-Object { $_ -match '\b(passed|failed|error)' } | Select-Object -Last 1)
-    $backend.Line = "$summary".Trim()
-    if ($summary -match '(\d+) passed') { $backend.Passed = [int]$Matches[1] }
-    if ($summary -match '(\d+) failed') { $backend.Failed = [int]$Matches[1] } else { $backend.Failed = 0 }
-    if ($summary -match '(\d+) skipped') { $backend.Skipped = [int]$Matches[1] } else { $backend.Skipped = 0 }
+    if ($hasPytest) {
+      $t = Invoke-NexusNative -File $py -Arguments @('-m', 'pytest', '-q', '-p', 'no:cacheprovider') -WorkingDirectory $RepoRoot -Environment $pyEnv
+      $summary = ($t.Output -split "`n" | Where-Object { $_ -match '\b(passed|failed|error)' } | Select-Object -Last 1)
+      $backend.Line = "$summary".Trim()
+      if ($summary -match '(\d+) passed') { $backend.Passed = [int]$Matches[1] }
+      if ($summary -match '(\d+) failed') { $backend.Failed = [int]$Matches[1] } else { $backend.Failed = 0 }
+      if ($summary -match '(\d+) skipped') { $backend.Skipped = [int]$Matches[1] } else { $backend.Skipped = 0 }
+      $failLines = @($t.Output -split "`n" | Where-Object { $_ -match '^(FAILED|ERROR)' })
+    } else {
+      $t = Invoke-NexusNative -File $py -Arguments @('-m', 'unittest', 'discover', '-s', 'tests') -WorkingDirectory $RepoRoot -Environment $pyEnv
+      $lines = @($t.Output -split "`n")
+      $ran = 0; $failures = 0; $errors = 0; $skipped = 0
+      $ranLine = $lines | Where-Object { $_ -match '^Ran (\d+) test' } | Select-Object -Last 1
+      if ($ranLine -match '^Ran (\d+)') { $ran = [int]$Matches[1] }
+      $status = "$($lines | Where-Object { $_ -match '^(OK|FAILED)\b' } | Select-Object -Last 1)".Trim()
+      if ($status -match 'failures=(\d+)') { $failures = [int]$Matches[1] }
+      if ($status -match 'errors=(\d+)') { $errors = [int]$Matches[1] }
+      if ($status -match 'skipped=(\d+)') { $skipped = [int]$Matches[1] }
+      $backend.Passed = $ran - $failures - $errors - $skipped
+      $backend.Failed = $failures + $errors
+      $backend.Skipped = $skipped
+      $backend.Line = "$($ranLine.Trim()): $status"
+      $failLines = @($lines | Where-Object { $_ -match '^(FAIL|ERROR): ' })
+    }
     if ($t.ExitCode -eq 0) { Record 'backend tests' 'PASS' $backend.Line } else {
+      if (-not $backend.Line) { $backend.Line = "exit $($t.ExitCode): " + (($t.Output -split "`n" | Where-Object { $_.Trim() } | Select-Object -Last 3) -join ' | ') }
       Record 'backend tests' 'FAIL' $backend.Line
-      ($t.Output -split "`n" | Where-Object { $_ -match '^(FAILED|ERROR)' } | Select-Object -First 15) | ForEach-Object { Write-Host "   $_" }
+      $failLines | Select-Object -First 15 | ForEach-Object { Write-Host "   $_" }
     }
   } catch { Record 'backend tests' 'FAIL' $_.Exception.Message }
 }
@@ -133,17 +159,26 @@ $fe = [pscustomobject]@{ Passed = $null; Files = $null; Line = '' }
 if ($SkipFrontend) { Record 'frontend' 'SKIP' '(-SkipFrontend)' } else {
   Step 'Frontend: install, typecheck, tests, production build'
   try {
-    $r = Invoke-NexusPnpm -Arguments @('install', '--frozen-lockfile') -WorkingDirectory $P.Frontend
-    if ($r.ExitCode -ne 0) { throw "pnpm install failed: $($r.Output.Substring(0, [Math]::Min(300, $r.Output.Length)))" }
+    $r = Install-NexusFrontendDeps -WorkingDirectory $P.Frontend
+    if ($r.ExitCode -ne 0) {
+      Set-Content -LiteralPath $P.BuildLog -Value $r.Output
+      $tail = (($r.Output -split "`n" | Where-Object { $_.Trim() } | Select-Object -Last 4) -join ' | ')
+      throw "dependency install failed (exit $($r.ExitCode)); full log: $($P.BuildLog) :: $tail"
+    }
+    $toolName = "$($r.Tool.Kind) ($($r.Tool.File))"
+    Write-Host "Frontend tool: $toolName"
     $tc = Invoke-NexusPnpm -Arguments @('typecheck') -WorkingDirectory $P.Frontend
     Record 'frontend typecheck' $(if ($tc.ExitCode -eq 0) { 'PASS' } else { 'FAIL' }) ''
     $ft = Invoke-NexusPnpm -Arguments @('test') -WorkingDirectory $P.Frontend
-    $tl = ($ft.Output -split "`n" | Where-Object { $_ -match 'Tests\s+\d+' } | Select-Object -Last 1)
+    $tl = ($ft.Output -split "`n" | Where-Object { $_ -cmatch '^\s*Tests\s+\d+' } | Select-Object -Last 1)
     $fe.Line = "$tl".Trim()
     if ($tl -match 'Tests\s+(?:\d+ failed \| )?(\d+) passed') { $fe.Passed = [int]$Matches[1] }
     Record 'frontend tests' $(if ($ft.ExitCode -eq 0) { 'PASS' } else { 'FAIL' }) $fe.Line
     $fb = Invoke-NexusPnpm -Arguments @('build') -WorkingDirectory $P.Frontend
-    Record 'frontend build' $(if ($fb.ExitCode -eq 0 -and (Test-Path -LiteralPath (Join-Path $P.Dist 'index.html'))) { 'PASS' } else { 'FAIL' }) ''
+    $built = ($fb.ExitCode -eq 0 -and (Test-Path -LiteralPath (Join-Path $P.Dist 'index.html')))
+    Record 'frontend build' $(if ($built) { 'PASS' } else { 'FAIL' }) $(if ($built) { '' } else { (($fb.Output -split "`n" | Where-Object { $_.Trim() } | Select-Object -Last 4) -join ' | ') })
+    $allOk = ($tc.ExitCode -eq 0) -and ($ft.ExitCode -eq 0) -and $built
+    Record 'frontend' $(if ($allOk) { 'PASS' } else { 'FAIL' }) "via $toolName"
   } catch { Record 'frontend' 'FAIL' $_.Exception.Message }
 }
 
@@ -168,9 +203,13 @@ try {
   } else {
     $startArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Join-Path $RepoRoot 'Start-NEXUS.ps1'), '-Port', "$Port", '-WorkspaceRoot', $WorkspaceRoot, '-Python', $py)
     if ($NoBrowser) { $startArgs += '-NoBrowser' }
-    $st = Invoke-NexusNative -File "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Arguments $startArgs -WorkingDirectory $RepoRoot
+    # Not Invoke-NexusNative: Start-NEXUS starts the long-lived server with inherited handles, so a captured
+    # stdout pipe would stay open until the server exits and this step would block forever. Redirect the
+    # launcher to files instead and wait for the launcher process only (not its descendants).
+    $st = Invoke-NexusLauncher -Arguments $startArgs -WorkingDirectory $RepoRoot -LogDir $P.LogDir -TimeoutSeconds 600
     $health = Get-NexusHealth -Port $Port
     if ($st.ExitCode -eq 0 -and $health) {
+      Record 'launcher' 'PASS' "Start-NEXUS exit 0, server up on http://127.0.0.1:$Port/"
       Record 'launcher /health' 'PASS' "status=$($health.status) dispatch_ready=$($health.dispatch_ready) version=$($health.version)"
       $null = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/api/projects/rescan" -Method Post -TimeoutSec 60
       $ix = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/api/projects" -Method Get -TimeoutSec 20
