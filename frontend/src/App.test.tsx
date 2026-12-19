@@ -565,4 +565,46 @@ describe('NEXUS V2 Codex-style Desktop UI', () => {
     expect(container.querySelectorAll('p').length).toBe(2);
     expect(screen.getByText('Inline prose with A | B stays a paragraph.')).toBeTruthy();
   });
+
+  it('shows optional GATE link to /exams/ in new window only when /api/exams/catalog reports available', async () => {
+    let examAvailable = false;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        const u = String(url);
+        if (u.includes('/api/exams/catalog')) {
+          return new Response(JSON.stringify({ available: examAvailable }), { status: 200 });
+        }
+        if (u.includes('/api/models') || u.includes('/api/threads')) {
+          return new Response(JSON.stringify({ detail: 'Not found' }), { status: 404 });
+        }
+        if (u.includes('/api/projects')) {
+          return new Response(
+            JSON.stringify({
+              projects: [
+                { project_id: 'nexus', name: 'NEXUS', root_path: 'C:\\Projects\\NEXUS', origin_source: 'codex', detected_stack: [], summary: '', worktrees: [], is_self: true, markers: [] },
+              ],
+              total: 1,
+              roots: [],
+              last_scanned_at: '',
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(JSON.stringify({ providers: [], events: [], settings: {}, roles: [], handoffs: [], checkpoints: [] }), { status: 200 });
+      })
+    );
+
+    const { unmount } = render(<App />);
+    await screen.findByText('What should we build next?');
+    expect(screen.queryByRole('link', { name: /GATE/i })).toBeNull();
+
+    unmount();
+    examAvailable = true;
+    render(<App />);
+    const link = await screen.findByRole('link', { name: /GATE/i });
+    expect(link.getAttribute('href')).toBe('/exams/');
+    expect(link.getAttribute('target')).toBe('_blank');
+    expect(link.getAttribute('rel')).toContain('noopener');
+  });
 });

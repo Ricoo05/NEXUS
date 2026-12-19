@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { PanelLeftOpen, PanelRightOpen, Search, X } from 'lucide-react';
+import { ExternalLink, PanelLeftOpen, PanelRightOpen, Search, X } from 'lucide-react';
 import { API_BASE, api } from './api';
 import { CommandPalette } from './components/CommandPalette';
 import { Composer } from './components/Composer';
@@ -112,6 +112,7 @@ export function App() {
   const [freshChatPerTopic, setFreshChatPerTopic] = useState(true);
   const [topicShiftHint, setTopicShiftHint] = useState<TopicCheckResult | null>(null);
   const [keepContextOnce, setKeepContextOnce] = useState(false);
+  const [gateExamUrl, setGateExamUrl] = useState<string | null>(null);
   const [authReports, setAuthReports] = useState<Record<string, AuthCheckReport>>({});
   const [isolation, setIsolation] = useState<IsolationReport | null>(null);
   const [probing, setProbing] = useState(false);
@@ -299,6 +300,33 @@ export function App() {
     setKeepContextOnce(false);
     setTopicShiftHint(null);
   }, [activeThreadId]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const targetProject =
+      activeProjectId !== ALL_PROJECTS
+        ? activeProjectId
+        : activeThread?.projectId && activeThread.projectId !== ALL_PROJECTS
+        ? activeThread.projectId
+        : ALL_PROJECTS;
+    void api
+      .getExamCatalog(targetProject)
+      .then((res) => {
+        if (cancelled) return;
+        if (res?.available) {
+          const raw = typeof res.url === 'string' && res.url.startsWith('/') ? res.url : '/exams/';
+          setGateExamUrl(`${API_BASE}${raw}`);
+        } else {
+          setGateExamUrl(null);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setGateExamUrl(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeProjectId, activeThread?.projectId]);
 
   useEffect(() => {
     const trimmed = composerText.trim();
@@ -626,6 +654,18 @@ export function App() {
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5">
+            {gateExamUrl && (
+              <a
+                href={gateExamUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                title="Open GATE exams in new window"
+                className="inline-flex items-center gap-1 rounded-md border border-nx-line2 bg-nx-raised px-2 py-1 text-[11px] font-medium text-zinc-200 transition-colors hover:border-nx-line3 hover:bg-nx-hover"
+              >
+                <span>GATE</span>
+                <ExternalLink className="h-3 w-3 text-zinc-400" />
+              </a>
+            )}
             {status && !status.dispatch_ready && (
               <button
                 type="button"
