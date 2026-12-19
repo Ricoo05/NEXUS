@@ -17,6 +17,7 @@ import sys
 import tempfile
 from typing import Any
 
+from .providers import find_claude_executable, find_codex_executable
 from .isolation import (
     build_worker_env,
     find_foreign_appcontainer_aces,
@@ -41,7 +42,7 @@ def _resolve_executable(
     if executable:
         return executable
     if provider == "codex":
-        return shutil.which("codex") or "codex"
+        return find_codex_executable() or "codex"
     if provider == "antigravity":
         candidate = (local_tools / "agy.exe") if local_tools is not None else None
         return str(candidate) if candidate is not None and candidate.is_file() else (shutil.which("agy") or "agy.exe")
