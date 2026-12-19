@@ -2,6 +2,55 @@ import { Fragment, useState } from 'react';
 import { Check, Copy } from 'lucide-react';
 
 const SAFE_URL = /^(https?:\/\/|mailto:)/i;
+const TABLE_SEP_CELL = /^:?-{2,}:?$/;
+
+function splitTableRow(line: string): string[] {
+  const raw = line.trim();
+  const inner = raw.startsWith('|') ? raw.slice(1) : raw;
+  const trimmed = inner.endsWith('|') && !inner.endsWith('\\|') ? inner.slice(0, -1) : inner;
+  const cells: string[] = [];
+  let cur = '';
+  let inCode = false;
+  for (let idx = 0; idx < trimmed.length; idx++) {
+    const ch = trimmed[idx];
+    if (ch === '\\' && trimmed[idx + 1] === '|') {
+      cur += '|';
+      idx++;
+      continue;
+    }
+    if (ch === '`') {
+      inCode = !inCode;
+      cur += ch;
+      continue;
+    }
+    if (ch === '|' && !inCode) {
+      cells.push(cur.trim());
+      cur = '';
+      continue;
+    }
+    cur += ch;
+  }
+  cells.push(cur.trim());
+  return cells;
+}
+
+function parseSeparatorRow(line: string): Array<'left' | 'center' | 'right'> | null {
+  if (!line.includes('|')) return null;
+  const cells = splitTableRow(line);
+  if (cells.length === 0 || !cells.every((c) => TABLE_SEP_CELL.test(c))) return null;
+  return cells.map((c) => {
+    const left = c.startsWith(':');
+    const right = c.endsWith(':');
+    if (left && right) return 'center';
+    if (right) return 'right';
+    return 'left';
+  });
+}
+
+function isTableStart(lines: string[], idx: number): boolean {
+  if (idx + 1 >= lines.length) return false;
+  return lines[idx].includes('|') && parseSeparatorRow(lines[idx + 1]) !== null;
+}
 
 function highlightCode(code: string, lang: string): React.ReactNode[] {
   const isMarkup = ['json', 'yaml', 'yml', 'toml', 'md'].includes(lang.toLowerCase());
@@ -202,6 +251,59 @@ export function MarkdownView({ content }: { content: string }) {
       );
       continue;
     }
+    if (isTableStart(lines, i)) {
+      const headers = splitTableRow(lines[i]);
+      const alignments = parseSeparatorRow(lines[i + 1]) ?? [];
+      i += 2;
+      const bodyRows: string[][] = [];
+      while (
+        i < lines.length &&
+        lines[i].trim() &&
+        lines[i].includes('|') &&
+        !lines[i].startsWith('```') &&
+        !lines[i].startsWith('>') &&
+        !/^#{1,4}\s+/.test(lines[i])
+      ) {
+        bodyRows.push(splitTableRow(lines[i]));
+        i++;
+      }
+      const colCount = Math.max(headers.length, alignments.length, ...bodyRows.map((r) => r.length));
+      blocks.push(
+        <div key={`tbl-${k++}`} className="my-3 overflow-x-auto rounded-lg border border-nx-line2 bg-nx-panel">
+          <table className="w-full border-collapse text-left text-[13px] leading-relaxed">
+            <thead className="border-b border-nx-line2 bg-nx-raised">
+              <tr>
+                {Array.from({ length: colCount }, (_, ci) => (
+                  <th
+                    key={ci}
+                    style={{ textAlign: alignments[ci] ?? 'left' }}
+                    className="px-3 py-2 font-semibold text-zinc-100"
+                  >
+                    {renderInline(headers[ci] ?? '')}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-nx-line">
+              {bodyRows.map((row, ri) => (
+                <tr key={ri} className="hover:bg-white/[0.02]">
+                  {Array.from({ length: colCount }, (_, ci) => (
+                    <td
+                      key={ci}
+                      style={{ textAlign: alignments[ci] ?? 'left' }}
+                      className="px-3 py-2 align-top text-zinc-300"
+                    >
+                      {renderInline(row[ci] ?? '')}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      );
+      continue;
+    }
     const pLines: string[] = [];
     while (
       i < lines.length &&
@@ -210,7 +312,8 @@ export function MarkdownView({ content }: { content: string }) {
       !lines[i].startsWith('>') &&
       !/^#{1,4}\s+/.test(lines[i]) &&
       !/^\s*[-*]\s+/.test(lines[i]) &&
-      !/^\s*\d+\.\s+/.test(lines[i])
+      !/^\s*\d+\.\s+/.test(lines[i]) &&
+      !isTableStart(lines, i)
     ) {
       pLines.push(lines[i]);
       i++;
