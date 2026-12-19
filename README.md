@@ -1,138 +1,120 @@
 # NEXUS — Cross-Provider Engineering Orchestrator
 
-**NEXUS** coordinates **Claude Code**, **Google Antigravity CLI (`agy.exe`)** and **OpenAI Codex CLI** side by side (default failover order `claude -> antigravity -> codex`) using official subscription-backed CLIs, deterministic DAG scheduling, autonomous bidirectional quota-aware failover, transactional SQLite WAL state, cross-agent review, and a real-time **Command Center** dashboard.
+**NEXUS** unifies **Claude Code**, **Google Antigravity CLI (`agy.exe`)**, and **OpenAI Codex CLI** inside one fast, calm, Codex-style desktop workspace (default failover order `claude -> antigravity -> codex`). It runs official subscription-backed CLIs inside hardened Windows AppContainer isolation with dynamic scoped project ACLs, Combined-Intelligence Council synthesis, real-time streaming, cancellation, durable SQLite WAL threads, autonomous bidirectional quota-aware failover, and native single-window auto-close.
 
-> **Security invariant (fail-closed):** Production agent dispatch remains **`dispatch_ready: false` (`isolation_unavailable`)** until in-container provider authentication and complete process-tree/IPC isolation are verified. Quota and billing remain **`unknown`** unless officially exposed. Separately billed API fallback is **disabled by default** (`paid_api_fallback: false`).
+> **Security & billing invariants:**
+> - **Fail-closed dispatch:** Live execution unlocks only after `verify_appcontainer_boundary()` passes inside a non-admin Windows AppContainer.
+> - **Zero credential extraction:** Each provider signs in natively inside its own persistent AppContainer profile (`credentials_copied: false`).
+> - **No silent paid API fallback:** `paid_api_env_stripped: true` and `paid_api_fallback: false` by default.
+> - **Honest telemetry:** Quota and billing remain **`unknown`** unless officially exposed by the provider CLI.
 
 ## Quick Start (Windows 11)
 
-One-time setup, then a Desktop icon:
+One-time setup, then a single **NEXUS** Desktop icon:
 
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements-lock.txt
-powershell -ExecutionPolicy Bypass -File .\Install-DesktopShortcut.ps1 -IncludeStopShortcut
+powershell -ExecutionPolicy Bypass -File .\Install-DesktopShortcut.ps1
 ```
 
-Double-click **NEXUS** on the Desktop (or run `.\Start-NEXUS.ps1`). It builds the UI on first run, starts the loopback
-backend + UI as one hidden process (logs in `.nexus\logs\`, PID in `.nexus\run\`), waits for `/health`, and opens the Command
-Matrix in an Edge App Mode window (falls back to Chrome, then your default browser). It never starts a second server, and it
-indexes `%USERPROFILE%\Documents\Codex` plus this repo (override with `NEXUS_WORKSPACE_ROOTS`, e.g. `codex=C:\path;local=D:\repos`).
-Stop it with `.\Stop-NEXUS.ps1`. Developer mode with hot reload: `.\scripts\Start-NEXUS-Dev.ps1`.
+Double-click **NEXUS** on your Desktop (or run `.\Start-NEXUS.ps1`). It:
+- Resolves Python + built `frontend\dist` automatically (falls back to `npm.cmd` / `vite.cmd` if `pnpm` is unavailable).
+- Launches the loopback FastAPI backend + built UI in **~2.7–3.3s** while running zero-token AppContainer auth checks, CLI flag probes, and the isolation self-test in parallel in the background.
+- Opens an isolated **Microsoft Edge App Mode** window (`%LOCALAPPDATA%\NEXUS\edge-app-profile`, never touching personal Edge tabs).
+- **Closes automatically** when you close the main window (`Wait-NexusAppWindow` + backend `/api/lifecycle/{heartbeat,closing}` watchdog with 25s startup grace and 5.5s reload grace so `Ctrl+R` never kills the server).
 
-Verify everything on your machine in one run (zero-token provider checks, native tests, live scan, shortcut, launcher smoke test):
+`Stop-NEXUS.ps1` remains in the repository as a developer fallback (`Install-DesktopShortcut.ps1` removes redundant `NEXUS Stop.lnk` shortcuts by default). Developer hot-reload mode: `.\scripts\Start-NEXUS-Dev.ps1`.
 
-```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\Verify-NEXUS-Windows.ps1
-```
+### Optional: Native Tauri v2 Shell
 
-### Native shell (optional): Tauri v2
+`src-tauri/` wraps the built UI in a frameless native window with a system tray and global `Ctrl+Shift+N` shortcut. Requires Rust 1.94+ and WebView2. Start the backend first (`.\Start-NEXUS.ps1 -NoBrowser -NoAutoShutdown`), then run `cargo tauri dev` or `cargo tauri build`.
 
-`src-tauri/` wraps the built UI in a frameless native window with a system tray (`Show NEXUS`, `Rescan Projects`, `Open Logs`, `Quit`)
-and a global `Ctrl+Shift+N` shortcut (focuses the command composer; a key conflict is logged, never fatal). Requires **Rust 1.94+**
-and the Microsoft **WebView2** runtime (preinstalled on Windows 11). The shell talks to the backend on `127.0.0.1:8765`, so start
-that first (`.\Start-NEXUS.ps1 -NoBrowser`).
+## V2 Desktop Workspace (`frontend/`)
 
-```powershell
-cargo install tauri-cli --version "^2" --locked
-cd frontend; pnpm install; pnpm build; cd ..
-cargo tauri dev      # or: cargo tauri build  (NSIS installer)
-```
+React 18 + TypeScript + Vite + Tailwind CSS:
+- **Collapsible Left Sidebar:** `+ New Thread`, searchable **Project Registry** (45+ scanned local + Codex projects with grouped Git worktrees, plus `All Projects`), opt-in `Sync AGENTS.md` modal, thread history, and bottom provider status pill.
+- **Center Thread Canvas:** Clean streaming markdown thread view with honest live progress (`Running Claude, Antigravity… · Ns` + live partial preview; flips to `Synthesizing response…` only once synthesis starts), inline file-diff cards, and a collapsible **Compare** accordion for multi-model runs.
+- **Composer & Controls:**
+  - Modes: **Combined (Council)**, **3-Way Split**, **Auto Failover**, **Single AI**.
+  - **Models & Reasoning Effort** popover: `Fast`, `Balanced`, `Max Intelligence` presets, per-provider enable/disable checkboxes persisted in `localStorage` (e.g. keep Codex unchecked when out of quota), verified status badges, and `custom model id` support.
+  - Inline **Stop** button wired to `POST /api/threads/{id}/cancel` for immediate Job Object termination.
+- **Slide-Over Right Drawer (closed by default):** Live Git diffs, failover chain order, honest `UNKNOWN` quota/billing status, AppContainer auth/isolation probes, raw event log, and emergency stop controls.
+- **`Ctrl+K` Command Palette** (`Esc` closes popovers and drawer) and a top-level React `ErrorBoundary`.
 
-Closing the window hides it to the tray; use the tray **Quit** to exit. Regenerate the icon set with `python scripts/make_icon.py`.
-
-## Official In-Container Authentication (Never Copy Host Credentials)
+## Official In-Container Authentication
 
 ```powershell
-# Show exact official commands (no credentials read or copied)
-python -m nexus.auth_setup codex        # codex login --device-auth
-python -m nexus.auth_setup antigravity  # agy.exe login --no-browser
+# Print official interactive login commands (never reads or copies host creds)
 python -m nexus.auth_setup claude       # claude auth login (subscription only)
+python -m nexus.auth_setup antigravity  # agy.exe login --no-browser
+python -m nexus.auth_setup codex        # codex login --device-auth
 
-# Zero-token status checks inside each isolated AppContainer (exit 0 only when signed in)
+# Zero-token status checks inside each persistent AppContainer profile
 python -m nexus.auth_setup claude --check
 python -m nexus.auth_setup antigravity --check
 python -m nexus.auth_setup codex --check
 ```
 
-Failover order defaults to `claude -> antigravity -> codex`. Override it with the
-`NEXUS_PROVIDER_ORDER` environment variable (for example `codex,claude,antigravity`),
-`python -m nexus --provider-order ...`, or the `provider_order` setting
-(precedence: flag, env var, setting, default). `codex.exe` is discovered automatically,
-including versioned `%LOCALAPPDATA%\OpenAI\Codex\bin\<hash>\codex.exe` folders;
-`--executable` always wins.
+Override failover order via `NEXUS_PROVIDER_ORDER` (e.g. `codex,claude,antigravity`), `--provider-order`, or the `provider_order` setting. Override workspace scan roots via `NEXUS_WORKSPACE_ROOTS`. Override model defaults via `NEXUS_MODEL_CATALOG` or `~/.nexus/model_catalog.json`.
 
-## Verify Isolation Boundary (Zero Admin, Zero Docker, Zero WSL)
+## Isolation & Universal Project Access
+
+Run the standalone non-admin Windows AppContainer boundary self-test (no Docker, no WSL):
 
 ```powershell
 python -m nexus.isolation --check-outbound
 ```
 
-Verifies a non-admin Windows AppContainer (`S-1-15-3-1` `internetClient` only, no `LoopbackExempt`, no `privateNetworkClientServer`) with inherited capability SIDs stripped:
-- Assigned file write **ALLOWED**
-- Unassigned file write, create, delete, rename, parent traversal, and hardlink **DENIED**
-- Cooperative IPv4 `127.0.0.1` and IPv6 `[::1]` HTTP write-helpers **BLOCKED**
-- Host Windows Named Pipe **BLOCKED**
-- Grandchild `cmd.exe` write **DENIED**
-- Outbound HTTPS to `api.openai.com:443` and `daily-cloudcode-pa.googleapis.com:443` **CONNECTED**
+When a thread targets any indexed project (`@project`), NEXUS:
+1. Resolves its real absolute `root_path` via `nexus/projects.py` and rejects drive roots, home root, Windows system directories, `AppData`, `auth-profiles`, and reparse points (`is_safe_project_dir()`).
+2. Grants only that provider's AppContainer SID refcounted `(OI)(CI)(RX)` (read/analysis) or `(OI)(CI)(M)` (explicit `split_part` worktree edit) on that single directory and revokes it cleanly via `icacls /remove:g` on exit (`scoped_project_acl()`).
+3. Scopes `GIT_CONFIG_*` `safe.directory` strictly to that project root (never `*`), appends `C:\Program Files\Git\cmd` to worker `PATH` when present, binds `stdin` to `NUL`, tails stdout live every 120ms, and enforces `KILL_ON_JOB_CLOSE` Job Object cleanup.
+4. Injects a compact (`< 8 KB`), secret-redacted **context packet** (`root_path`, branch, `git status --short`, last 10 `git log --oneline` commits, top-level files, `README` and `TODO` excerpts; `@all-projects` receives a portfolio index with resolved paths).
 
-## Shared Project Registry (Claude + Antigravity + Codex see the same projects)
-
-NEXUS indexes every project under its workspace roots into a normalized **Project Manifest** (id, name, root, origin
-`codex|antigravity|claude|local`, branch, remote with credentials stripped, dirty flag, detected stack, summary,
-grouped Git worktrees, last activity). Discovery is bounded and read-only: it skips `node_modules`, `.venv`, `dist`,
-`build`, `.git`, `__pycache__`, `.nexus/logs`, never follows symlinked directories, and folds linked worktrees into their
-parent project.
-
-- Roots: `NEXUS_WORKSPACE_ROOTS` (`;` on Windows, `:` elsewhere; optional `origin=path`) or, by default, `~\Documents\Codex`
-  (Windows) plus the NEXUS repo root. Add/remove more with `POST /api/projects/roots` or the UI.
-- API: `GET /api/projects`, `POST /api/projects/rescan`, `POST /api/projects/roots`,
-  `GET /api/projects/{id}/context`, `POST /api/projects/{id}/sync-context`, `POST /api/projects/{id}/ledger`.
-- CLI: `python -m nexus.projects roots | scan | list | sync <id> [--dry-run]`.
-- Every dispatched task (and every failover handoff) carries a compact **Shared Project Context Packet**: the project
-  manifest, the shared ledger (decisions, completed work, active errors, file-scope boundaries), recent cross-AI handoffs
-  and an index of all other projects. It is rendered as data, not instructions.
-- **Opt-in sync** (`sync-context`) creates or appends `AGENTS.md` (single source of truth for Codex and Antigravity, kept
-  under 24 KB), makes `CLAUDE.md` import it with `@AGENTS.md`, and writes `.nexus/project-memory.json`. It never overwrites
-  existing text, never touches symlinks, and never writes secrets. Nothing is synced unless you ask.
-
-## Industrial 3D Command Matrix (frontend)
-
-`frontend/` is a React 18 + Vite + Tailwind app. Layout: top command bar (project pill, routing badge, `Ctrl+K`, 3D/2D toggle) |
-left Shared Projects Explorer + workload/isolation telemetry | centre orchestration viewport | right Failover Chain Sequencer |
-bottom command composer (`Ctrl+Enter`) and a multiplexed log console.
-
-- **3D viewport** (`three` + `@react-three/fiber@8` + `drei`, lazy-loaded in its own chunk): a coordination hub and three provider cores
-  (Claude amber, Antigravity cyan, Codex emerald) joined by conduits. Core state is derived only from real backend data
-  (`components/matrix/matrixModel.ts`). A provider that was never verified is `UNKNOWN`, never `READY`.
-- **WebGL is optional.** No WebGL, a lost context, or any render error drops to the 2D tactical graph with a visible notice;
-  `prefers-reduced-motion` is honoured. Choose with the 3D/2D toggle (stored in `localStorage`).
-- **Honest telemetry.** Quota percentages and the 20% / 10% markers appear only when the provider reports real telemetry; otherwise `UNKNOWN`.
-  Isolation fields (`AppContainer SID`, `paid_api_env_stripped`, `credentials_copied`) show a real `--check` report or "not checked".
-- Dispatch stays fail-closed until the isolation boundary is verified (the composer says "plans only").
-
-```powershell
-cd frontend
-pnpm install
-pnpm typecheck; pnpm test; pnpm build   # tests mock WebGL, so they pass without a GPU
-```
+### Verified CLI Execution Flags (Windows AppContainer)
+- **Claude (`claude.exe`):** `--permission-mode dontAsk --permission-prompts none --disallowedTools Bash --allowedTools Read Glob Grep PowerShell --add-dir <project_root>` for read turns (`acceptEdits` + `Edit Write` for write turns). MSYS2 `bash.exe` crashes in AppContainer (`NtCreateDirectoryObject 0xC0000022`), so `PowerShell` is used instead while NTFS ACLs enforce read-only vs write.
+- **Antigravity (`agy.exe`):** `--no-server --sandbox --mode plan --dangerously-skip-permissions --add-dir <project_root>` for read turns (`accept-edits` for write turns). Verified real slugs: `gemini-helium-{low,medium,high,xhigh}` and `gemini-4-hydrogen-{low,medium,high,xhigh}` (`--effort` omitted when encoded in the slug).
+- **Codex (`codex.exe`):** `--sandbox read-only --skip-git-repo-check` for read turns (`workspace-write` for write turns). Model slugs remain honestly marked `unverified` in `model_catalog.py` until live-tested.
 
 ## Architecture
 
-- `nexus/isolation.py` — Hardened non-admin Windows AppContainer runner & self-test (`build_worker_env` strips paid API keys by default; `System32` PowerShell fallback for CI runners)
-- `nexus/store.py` — Transactional SQLite WAL ledger (`tasks`, `task_meta`, `projects`, `providers`, `handoffs`, `checkpoints`, `roles`, `events`, `reviews`, `memory`, `approvals`, `settings`, `audit_log`)
-- `nexus/adapters.py` — Official `CodexAdapter`, `AntigravityAdapter` (`agy.exe --no-server --sandbox --output-format stream-json`), and CI `SimulatedAdapter`
-- `nexus/events_parser.py` — Redacted JSONL / `stream-json` parsers for Codex and Antigravity (drops private `reasoning`/`thought`/`thinking` deltas)
-- `nexus/worker.py` — Fail-closed dispatch guard, worktree change collector, path-scope verifier, and `nexus.completion.v1` artifact builder
-- `nexus/router.py` — 10 routing modes (including `autonomous`), bounded exponential backoff, quota-aware failover, and deterministic master-prompt DAG decomposer
-- `nexus/failover.py` — Independent deterministic bidirectional failover, 20%/10% quota thresholds, handoff packages, checkpoints, dynamic role reassignment, and recovery hysteresis
-- `nexus/coordinator.py` — Sole coordinator authority (fenced leases, crash recovery, stream ingestion, scope-checked completion, plan import, ledger export, fail-closed gate, measured analytics)
-- `nexus/benchmark.py` — Deterministic zero-model-call local benchmark (`python -m nexus.benchmark`)
-- `nexus/worktrees.py` — Read-only Git inspection & protected-branch guardrails
-- `nexus/redaction.py` — Automatic secret redaction for events, logs, memory, handoffs, and diffs
-- `nexus/api.py` — Loopback-only FastAPI v0.3.0 server with restricted CORS, real SSE event stream (`/api/v1/events/stream`), plan import (`/api/v1/plans/import`), and ledger export (`/api/v1/ledger/export`)
-- `frontend/` — React + TypeScript + Vite + Tailwind CSS + React Flow Command Center (11 screens, built with `pnpm`)
-- `samples/demo-plan.json` — Example declarative cross-provider DAG plan
+- `nexus/isolation.py` — Hardened Windows AppContainer runner, `build_worker_env`, `is_safe_project_dir`, refcounted `scoped_project_acl`, Job Object cleanup, and self-test
+- `nexus/auth_setup.py` — Persistent per-provider AppContainer profile login & zero-token `--check`
+- `nexus/model_catalog.py` — Data-driven model & effort catalog, CLI flag verification (`probe_cli_flags`), and override loader
+- `nexus/council.py` — Combined-Intelligence Council, 3-Way Split, Auto Failover, Single AI engine with live streaming deltas, `cancel_message`/`cancel_all`, and real `agy.exe`/`claude.exe` stream parsers
+- `nexus/adapters.py` — Official `ClaudeAdapter`, `AntigravityAdapter`, `CodexAdapter`, and CI `SimulatedAdapter`
+- `nexus/projects.py` — Read-only workspace discovery (worktree grouping, orphan filtering), rich `< 8 KB` repo snapshot context packets, and opt-in `AGENTS.md` / `CLAUDE.md` sync
+- `nexus/store.py` — Transactional SQLite WAL ledger plus durable `StoreThreadStore`
+- `nexus/failover.py` & `nexus/router.py` — Deterministic quota-aware failover, circuit breakers, cooldowns, checkpoints, and dynamic role reassignment
+- `nexus/coordinator.py` — Sole coordinator authority, parallel startup auth checks, scoped AppContainer launcher, and measured analytics
+- `nexus/api.py` & `nexus/__main__.py` — Loopback FastAPI v0.3.0 server with `/api/models`, `/api/threads`, `/api/threads/{id}/cancel`, `/api/lifecycle/{heartbeat,closing}`, SSE streams, and automatic single-window shutdown
+- `Start-NEXUS.ps1`, `Stop-NEXUS.ps1`, `Install-DesktopShortcut.ps1`, `scripts/NexusCommon.ps1` — Silent Windows desktop launcher & single-icon installer
+
+## Known Limitations
+
+- Optional `rg.exe` on `PATH` is not bundled into the minimal AppContainer environment, so Claude's built-in `Glob`/`Grep` tools may fall back to `PowerShell` or `<project_context>`.
+- Claude occasionally runs `git -C` directly before mounting `P:\` in AppContainer PowerShell 5.1 (in which case it relies on the live `git log` / `git status` already injected into `<project_context>`).
+- Codex model IDs remain marked `unverified` in the catalog until tested live with available Codex quota.
+
+## Tests & Benchmark
+
+```powershell
+# Backend, isolation, council, failover, project registry, and HTTP API tests
+python -m pip install -r requirements-dev.txt
+python -m unittest discover -s tests
+
+# Deterministic zero-model-call scheduler benchmark
+python -m nexus.benchmark
+
+# Frontend typecheck, Vitest, and production build
+cd frontend
+pnpm typecheck   # or .\node_modules\.bin\tsc.cmd --noEmit
+pnpm test        # or .\node_modules\.bin\vitest.cmd run
+pnpm build       # or .\node_modules\.bin\vite.cmd build
+```
+
+Verified on Windows 11 (`nexus/v2/unified`): Backend **227/227 OK** (2 skipped), Frontend **8/8 Vitest** + clean TypeScript & Vite build, live Combined Council smoke tests (Claude `sonnet` + Antigravity `gemini-helium-low`, Codex disabled): `@atlas` **27.81s**, `@nexus` **36.27s**, cancel **0.83s**, leftover AppContainer ACEs **`[]`**, single-window auto-close **3.97s**.
 
 ## Documentation
 
@@ -142,21 +124,3 @@ pnpm typecheck; pnpm test; pnpm build   # tests mock WebGL, so they pass without
 - [Troubleshooting](docs/TROUBLESHOOTING.md)
 - [Verified Provider Capabilities](.nexus/PROVIDER_CAPABILITIES.md)
 - [API v1 Contract](.nexus/contracts/api-v1.md)
-
-## Tests & Benchmark
-
-```powershell
-# Backend, isolation, failover, worker, parser, security, and live HTTP API tests
-# (test-only deps: httpx for FastAPI's TestClient, pytest optional)
-python -m pip install -r requirements-dev.txt
-python -m unittest discover -s tests -v
-
-# Zero-model-call deterministic scheduler benchmark
-python -m nexus.benchmark
-
-# Frontend typecheck, Vitest, and production build
-cd frontend
-pnpm typecheck
-pnpm test
-pnpm build
-```

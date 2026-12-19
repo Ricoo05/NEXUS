@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { PanelLeftOpen, PanelRightOpen, Search, X } from 'lucide-react';
-import { api } from './api';
+import { API_BASE, api } from './api';
 import { CommandPalette } from './components/CommandPalette';
 import { Composer } from './components/Composer';
 import { RightDrawer, type DrawerTab } from './components/RightDrawer';
@@ -190,7 +190,7 @@ export function App() {
     const tick = async () => {
       attempts += 1;
       try {
-        const res = await fetch('/health');
+        const res = await fetch(`${API_BASE}/health`);
         if (res.ok) {
           const h = (await res.json()) as { startup_complete?: boolean };
           if (h.startup_complete) {
@@ -228,7 +228,7 @@ export function App() {
         ? crypto.randomUUID()
         : `tab-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const beat = () => {
-      void fetch('/api/lifecycle/heartbeat', {
+      void fetch(`${API_BASE}/api/lifecycle/heartbeat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ client_id: clientId }),
@@ -239,13 +239,13 @@ export function App() {
       const payload = JSON.stringify({ client_id: clientId });
       try {
         if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
-          navigator.sendBeacon('/api/lifecycle/closing', new Blob([payload], { type: 'application/json' }));
+          navigator.sendBeacon(`${API_BASE}/api/lifecycle/closing`, new Blob([payload], { type: 'application/json' }));
           return;
         }
       } catch {
         // fallback below
       }
-      void fetch('/api/lifecycle/closing', {
+      void fetch(`${API_BASE}/api/lifecycle/closing`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: payload,

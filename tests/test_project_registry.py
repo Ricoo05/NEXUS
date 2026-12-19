@@ -174,14 +174,14 @@ class ScannerTests(unittest.TestCase):
 class RootParsingTests(unittest.TestCase):
     def test_env_parsing_with_explicit_origin_and_windows_separator(self) -> None:
         with mock.patch.object(P.os, "pathsep", ";"):
-            roots = P.parse_workspace_roots(r"codex=C:\Users\arhit\Documents\Codex;D:\Work;antigravity=D:\AG")
+            roots = P.parse_workspace_roots(r"codex=C:\Users\developer\Documents\Codex;D:\Work;antigravity=D:\AG")
         self.assertEqual([o for _p, o in roots], ["codex", "local", "antigravity"])
-        self.assertEqual(roots[0][0], r"C:\Users\arhit\Documents\Codex")
+        self.assertEqual(roots[0][0], r"C:\Users\developer\Documents\Codex")
 
     def test_origin_inference_for_windows_style_paths(self) -> None:
-        self.assertEqual(P.infer_origin(r"C:\Users\arhit\Documents\Codex\2026-10-22\i\outputs\NEXUS"), "codex")
-        self.assertEqual(P.infer_origin(r"C:\Users\arhit\.claude\projects\x"), "claude")
-        self.assertEqual(P.infer_origin(r"C:\Users\arhit\Antigravity\work"), "antigravity")
+        self.assertEqual(P.infer_origin(r"C:\Users\developer\Documents\Codex\2026-10-22\i\outputs\NEXUS"), "codex")
+        self.assertEqual(P.infer_origin(r"C:\Users\developer\.claude\projects\x"), "claude")
+        self.assertEqual(P.infer_origin(r"C:\Users\developer\Antigravity\work"), "antigravity")
         self.assertEqual(P.infer_origin(r"C:\dev\random"), "local")
 
     def test_root_validation_rejects_unsafe_paths(self) -> None:

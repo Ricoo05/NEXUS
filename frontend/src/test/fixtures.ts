@@ -73,7 +73,7 @@ export function manifest(name: string, over: Partial<ProjectManifest> = {}): Pro
   return {
     project_id: name.toLowerCase(),
     name,
-    root_path: `C:\\Users\\arhit\\Documents\\Codex\\${name}`,
+    root_path: `C:\\Users\\developer\\Documents\\Codex\\${name}`,
     origin_source: 'codex',
     git_branch: 'main',
     git_remote: null,
