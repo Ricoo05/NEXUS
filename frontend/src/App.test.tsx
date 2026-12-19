@@ -159,4 +159,54 @@ describe('NEXUS V2 Codex-style Desktop UI', () => {
     expect(await screen.findByText(/Planned on Live Coordinator/i)).toBeTruthy();
     expect(screen.getByRole('button', { name: /Compare Claude · Antigravity · Codex/i })).toBeTruthy();
   });
+
+  it('allows selecting Auto mode and renders routing, consensus, and straggler cut badges calmly', async () => {
+    render(<App />);
+    await screen.findByText('What should we build next?');
+    fireEvent.click(screen.getByRole('button', { name: 'Combined' }));
+    const autoBtn = screen.getByRole('button', { name: /Adaptive \(Auto\)/i });
+    expect(autoBtn).toBeTruthy();
+    fireEvent.click(autoBtn);
+    expect(screen.getByRole('button', { name: 'Auto' })).toBeTruthy();
+
+    const { ThreadCanvas } = await import('./components/ThreadCanvas');
+    const { DEFAULT_MODELS } = await import('./models');
+    render(
+      <ThreadCanvas
+        messages={[
+          {
+            id: 'msg_auto_1',
+            role: 'assistant',
+            content: 'Unified consensus answer.',
+            createdAt: '2026-12-20T00:00:00Z',
+            mode: 'council',
+            routing: {
+              requested: 'auto',
+              resolved: 'council',
+              reason: 'complex request benefits from synthesis',
+              effort_adjustments: { claude: 'high' },
+            },
+            consensus: { score: 0.72, level: 'high', outliers: ['codex'] },
+            contributions: [
+              { provider: 'claude', model: 'sonnet', effort: 'high', status: 'done', content: 'Claude view.' },
+              { provider: 'antigravity', model: 'gemini-helium-medium', effort: 'medium', status: 'done', content: 'AGY view.' },
+              { provider: 'codex', model: 'gpt-6.2-sol', effort: 'medium', status: 'skipped', errorCode: 'straggler_cut', content: '' },
+            ],
+          },
+        ]}
+        catalog={DEFAULT_MODELS}
+        activeProjectName="NEXUS"
+        onUseStarter={() => {}}
+        onOpenDiffInDrawer={() => {}}
+      />
+    );
+    expect(screen.getByText('council')).toBeTruthy();
+    expect(screen.getByText('complex request benefits from synthesis')).toBeTruthy();
+    expect(screen.getByText(/effort: Claude=high/i)).toBeTruthy();
+    expect(screen.getByText(/consensus: high \(0\.72\)/i)).toBeTruthy();
+    expect(screen.getByText(/outlier: Codex/i)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: /Compare Claude · Antigravity · Codex/i }));
+    expect(screen.getByText('Cut to save time.')).toBeTruthy();
+    expect(screen.queryByText('straggler_cut')).toBeNull();
+  });
 });

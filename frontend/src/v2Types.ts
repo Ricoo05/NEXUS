@@ -88,6 +88,22 @@ export interface FailoverHop {
   at?: string;
 }
 
+export interface MessageRouting {
+  requested: string;
+  resolved: ExecutionModeV2 | string;
+  reason: string;
+  order?: string[];
+  effort_adjustments?: Record<string, string>;
+}
+
+export interface SynthesisConsensus {
+  score: number;
+  level: string;
+  central?: string | null;
+  outliers?: string[];
+  centrality?: Record<string, number>;
+}
+
 export interface ThreadMessage {
   id: string;
   role: 'user' | 'assistant';
@@ -99,6 +115,11 @@ export interface ThreadMessage {
   simulated?: boolean;
   contributions?: ProviderContribution[];
   synthesisBasis?: string[];
+  routing?: MessageRouting;
+  consensus?: SynthesisConsensus;
+  synthesizer?: string | null;
+  skippedSynthesis?: string | null;
+  degradedSynthesis?: string | null;
   failover?: FailoverHop[];
   diffs?: FileDiffCard[];
   diffSummary?: string;
