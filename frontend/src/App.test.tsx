@@ -209,4 +209,104 @@ describe('NEXUS V2 Codex-style Desktop UI', () => {
     expect(screen.getByText('Cut to save time.')).toBeTruthy();
     expect(screen.queryByText('straggler_cut')).toBeNull();
   });
+
+  it('renders provisional_answer draft then replaces cleanly on synthesis_done, and renders hedge notes neutrally', async () => {
+    const encoder = new TextEncoder();
+    const ssePayload = [
+      'event: message_started\ndata: {"id":"msg-sse-1","routing":{"requested":"auto","resolved":"council","reason":"parallel synthesis"}}\n\n',
+      'event: agent_started\ndata: {"provider":"claude","model":"sonnet","effort":"low"}\n\n',
+      'event: agent_done\ndata: {"provider":"claude","status":"ok","text":"Provisional answer from Claude."}\n\n',
+      'event: provisional_answer\ndata: {"provider":"claude","text":"Provisional answer from Claude.","basis":["claude"]}\n\n',
+    ];
+    let releaseSecondChunk!: () => void;
+    const secondChunkGate = new Promise<void>((res) => {
+      releaseSecondChunk = res;
+    });
+    const stream = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        controller.enqueue(encoder.encode(ssePayload.join('')));
+        await secondChunkGate;
+        controller.enqueue(
+          encoder.encode(
+            'event: synthesis_done\ndata: {"provider":"antigravity","text":"Final synthesized response.","basis":["claude","antigravity"]}\n\n' +
+              'event: message_done\ndata: {"message":{"id":"msg-sse-1","mode":"auto","routing":{"requested":"auto","resolved":"council","reason":"parallel synthesis"},"agents":{"claude":{"model":"sonnet","effort":"low","status":"ok","text":"Provisional answer from Claude."}},"synthesis":{"text":"Final synthesized response.","basis":["claude","antigravity"]}}}\n\n'
+          )
+        );
+        controller.close();
+      },
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } }))
+    );
+
+    const { consumeContractSse } = await import('./v2Api');
+    const { ThreadCanvas } = await import('./components/ThreadCanvas');
+    const { DEFAULT_MODELS } = await import('./models');
+    const updates: import('./v2Types').ThreadMessage[] = [];
+    const initialMsg: import('./v2Types').ThreadMessage = {
+      id: 'msg-sse-1',
+      role: 'assistant',
+      content: '',
+      createdAt: '2026-12-20T00:00:00Z',
+      mode: 'auto',
+      streaming: true,
+    };
+    const ssePromise = consumeContractSse('/api/threads/thr-1/stream', initialMsg, {
+      onAssistantUpdate: (m: import('./v2Types').ThreadMessage) => updates.push(m),
+    });
+
+    await vi.waitFor(() => {
+      expect(updates.some((u) => u.provisional && u.content === 'Provisional answer from Claude.')).toBe(true);
+    });
+    const draftMsg = updates.find((u) => u.provisional)!;
+    const { rerender } = render(
+      <ThreadCanvas
+        messages={[draftMsg]}
+        catalog={DEFAULT_MODELS}
+        activeProjectName="NEXUS"
+        onUseStarter={() => {}}
+        onOpenDiffInDrawer={() => {}}
+      />
+    );
+    expect(screen.getByText('Draft, refining...')).toBeTruthy();
+    expect(screen.getByText('Provisional answer from Claude.')).toBeTruthy();
+
+    releaseSecondChunk();
+    const finalMsg = await ssePromise;
+    expect(finalMsg.provisional).toBe(false);
+    expect(finalMsg.content).toBe('Final synthesized response.');
+    rerender(
+      <ThreadCanvas
+        messages={[
+          finalMsg,
+          {
+            id: 'msg_hedge_1',
+            role: 'assistant',
+            content: 'Hedged winner response.',
+            createdAt: '2026-12-20T00:00:00Z',
+            mode: 'failover',
+            hedged: true,
+            hedge: { from: 'claude', to: 'antigravity', afterMs: 8000 },
+            routing: { requested: 'auto', resolved: 'failover', reason: 'simple lookup' },
+            contributions: [
+              { provider: 'antigravity', model: 'gemini-helium-low', effort: 'low', status: 'done', content: 'Fast reply.' },
+              { provider: 'claude', model: 'opus', effort: 'max', status: 'skipped', errorCode: 'hedge_lost', content: '' },
+            ],
+          },
+        ]}
+        catalog={DEFAULT_MODELS}
+        activeProjectName="NEXUS"
+        onUseStarter={() => {}}
+        onOpenDiffInDrawer={() => {}}
+      />
+    );
+    expect(screen.queryByText('Draft, refining...')).toBeNull();
+    expect(screen.queryByText('Provisional answer from Claude.')).toBeNull();
+    expect(screen.getByText('Final synthesized response.')).toBeTruthy();
+    expect(screen.getByText('backup started after 8s')).toBeTruthy();
+    expect(screen.getByText('hedged')).toBeTruthy();
+    expect(screen.getByText('cut to save time')).toBeTruthy();
+    expect(screen.queryByText('hedge_lost')).toBeNull();
+  });
 });
