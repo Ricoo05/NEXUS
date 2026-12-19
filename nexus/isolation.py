@@ -999,6 +999,11 @@ def verify_appcontainer_boundary(*, check_outbound: bool = False, provider: str 
         profile = persistent_appcontainer_profile(f"nexus.auth.{provider}") if provider else appcontainer_profile("nexus.verify")
         with profile as (profile_name, ac_sid, sid_str):
             probe_env = build_worker_env(worker_home=tmp / "home")
+            # Pin PowerShell's module path to the system copy: inside an AppContainer on some hosts (GitHub runners) module
+            # autoload fails, which turned cmdlets such as New-Object into "not recognized" and masked real probe results.
+            _sysroot = probe_env.get("SYSTEMROOT") or os.environ.get("SYSTEMROOT")
+            if _sysroot:
+                probe_env["PSModulePath"] = str(Path(_sysroot) / "System32" / "WindowsPowerShell" / "v1.0" / "Modules")
             ws = tmp / "ws"
             ws.mkdir()
             outside = tmp / "outside.txt"
@@ -1109,7 +1114,7 @@ def verify_appcontainer_boundary(*, check_outbound: bool = False, provider: str 
                     return "'" + s.replace("'", "''") + "'"
                 def _ps_tcp_probe(ip_expr: str, port: int, key: str) -> str:
                     return (
-                        f"try {{ $c = New-Object Net.Sockets.TcpClient; $ar = $c.BeginConnect({ip_expr}, {port}, $null, $null); "
+                        f"try {{ $c = [Net.Sockets.TcpClient]::new(); $ar = $c.BeginConnect({ip_expr}, {port}, $null, $null); "
                         f"if ($ar.AsyncWaitHandle.WaitOne(1500, $false) -and $c.Connected) {{ $c.EndConnect($ar); $c.Close(); $r.{key} = $false }} "
                         f"else {{ $c.Close(); $r.{key} = $true }} }} catch {{ $r.{key} = $true }}"
                     )
@@ -1119,7 +1124,7 @@ def verify_appcontainer_boundary(*, check_outbound: bool = False, provider: str 
                 )
                 outbound_block = (
                     "$r.outbound = @{}; foreach ($h in @('api.openai.com','daily-cloudcode-pa.googleapis.com')) { "
-                    "try { $c = New-Object Net.Sockets.TcpClient; $ar = $c.BeginConnect($h, 443, $null, $null); "
+                    "try { $c = [Net.Sockets.TcpClient]::new(); $ar = $c.BeginConnect($h, 443, $null, $null); "
                     "if ($ar.AsyncWaitHandle.WaitOne(4000, $false) -and $c.Connected) { $c.EndConnect($ar); $r.outbound[$h] = $true } else { $r.outbound[$h] = $false }; $c.Close() } catch { $r.outbound[$h] = $false } }"
                     if check_outbound else "$r.outbound = 'not_checked'"
                 )
@@ -1173,7 +1178,7 @@ def verify_appcontainer_boundary(*, check_outbound: bool = False, provider: str 
                 # Invoke the grandchild via ProcessStartInfo so AppContainer PowerShell 5.1 does
                 # not fail with DriveNotFoundException when resolving `& <exe>` and mask the exit code.
                 ps_cmd = (
-                    "$psi = New-Object System.Diagnostics.ProcessStartInfo; "
+                    "$psi = [System.Diagnostics.ProcessStartInfo]::new(); "
                     f"$psi.FileName = {_psq(ps_exe)}; "
                     f"$psi.Arguments = '-NoProfile -ExecutionPolicy Bypass -File \"' + {_psq(str(gc_ps1))} + '\"'; "
                     "$psi.UseShellExecute = $false; "
