@@ -187,6 +187,16 @@ class BrokerTests(unittest.TestCase):
         self.approve(call)
         self.assertEqual(self.broker.run(call["id"])["result"]["text"], "real")  # arguments come from the broker, not the approval
 
+    def test_denial_is_visible_without_running_and_status_is_reported(self) -> None:
+        call = self.broker.request("fake/echo", {"text": "x"})
+        self.assertEqual((call["state"], call["approval_status"]), ("pending_approval", "pending"))
+        self.approve(call, "denied")
+        shown = self.broker.describe(call["id"])
+        self.assertEqual((shown["state"], shown["approval_status"]), ("denied", "denied"))
+        other = self.broker.request("fake/echo", {"text": "y"})
+        self.approve(other)
+        self.assertEqual(self.broker.describe(other["id"])["approval_status"], "approved")
+
     def test_expiry(self) -> None:
         call = self.broker.request("fake/echo", {"text": "x"})
         self.approve(call)
