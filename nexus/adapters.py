@@ -6,9 +6,10 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
-from typing import Any, Protocol
+from typing import Any, Mapping, Protocol
 
 from .isolation import build_worker_env
+from .model_catalog import build_model_args
 from .providers import discover, find_claude_executable
 from .redaction import redact_text
 
@@ -40,7 +41,18 @@ class ProviderAdapter(Protocol):
     simulated: bool
 
     def health(self) -> dict[str, Any]: ...
-    def build_command(self, prompt: str, worktree: Path, *, session_id: str | None = None, timeout_seconds: int = 300) -> list[str]: ...
+    def build_command(
+        self,
+        prompt: str,
+        worktree: Path,
+        *,
+        session_id: str | None = None,
+        timeout_seconds: int = 300,
+        model: str | None = None,
+        effort: str | None = None,
+        flag_support: Mapping[str, bool] | None = None,
+        stream_partial: bool = False,
+    ) -> list[str]: ...
     def collect_usage(self) -> UsageObservation: ...
     def classify_error(self, returncode: int, output: str) -> str: ...
 
@@ -67,6 +79,7 @@ class CodexAdapter:
 
     provider_id = "codex"
     simulated = False
+    last_flag_warnings: list[str] = []
 
     def __init__(self, executable: str | None = None):
         self.executable = executable or shutil.which("codex")
@@ -86,13 +99,20 @@ class CodexAdapter:
         *,
         session_id: str | None = None,
         timeout_seconds: int = 300,
+        model: str | None = None,
+        effort: str | None = None,
+        flag_support: Mapping[str, bool] | None = None,
+        stream_partial: bool = False,
     ) -> list[str]:
         if not self.executable:
             raise FileNotFoundError("codex CLI not installed")
         base = [self.executable, "exec"]
         if session_id:
             base.extend(["resume", session_id])
-        base.extend(["-C", str(worktree), "--sandbox", "workspace-write", "--json", prompt])
+        base.extend(["-C", str(worktree), "--sandbox", "workspace-write", "--json"])
+        extra, self.last_flag_warnings = build_model_args("codex", model, effort, supported=flag_support)
+        base.extend(extra)
+        base.append(prompt)
         return base
 
     def worker_env(self, worker_home: Path | None = None, *, allow_paid_api_env: bool = False) -> dict[str, str]:
@@ -111,6 +131,7 @@ class AntigravityAdapter:
 
     provider_id = "antigravity"
     simulated = False
+    last_flag_warnings: list[str] = []
 
     def __init__(self, local_tools: Path | None = None, executable: str | None = None):
         self.local_tools = local_tools
@@ -135,6 +156,10 @@ class AntigravityAdapter:
         *,
         session_id: str | None = None,
         timeout_seconds: int = 300,
+        model: str | None = None,
+        effort: str | None = None,
+        flag_support: Mapping[str, bool] | None = None,
+        stream_partial: bool = False,
     ) -> list[str]:
         if not self.executable:
             raise FileNotFoundError("agy CLI not installed")
@@ -149,6 +174,8 @@ class AntigravityAdapter:
         ]
         if session_id:
             cmd.extend(["--conversation", session_id])
+        extra, self.last_flag_warnings = build_model_args("antigravity", model, effort, supported=flag_support)
+        cmd.extend(extra)
         cmd.extend(["-p", prompt])
         return cmd
 
@@ -228,6 +255,7 @@ class ClaudeAdapter:
 
     provider_id = "claude"
     simulated = False
+    last_flag_warnings: list[str] = []
 
     def __init__(self, executable: str | None = None, profile_root: Path | None = None):
         self.executable = executable or find_claude_executable()
@@ -248,6 +276,10 @@ class ClaudeAdapter:
         *,
         session_id: str | None = None,
         timeout_seconds: int = 300,
+        model: str | None = None,
+        effort: str | None = None,
+        flag_support: Mapping[str, bool] | None = None,
+        stream_partial: bool = False,
     ) -> list[str]:
         if not self.executable:
             raise FileNotFoundError("claude CLI not installed")
@@ -264,6 +296,8 @@ class ClaudeAdapter:
         ]
         if session_id:
             cmd.extend(["--resume", session_id])
+        extra, self.last_flag_warnings = build_model_args("claude", model, effort, supported=flag_support, stream_partial=stream_partial)
+        cmd.extend(extra)
         cmd.append(prompt)
         return cmd
 
@@ -308,7 +342,7 @@ class SimulatedAdapter:
             "simulated": True,
         }
 
-    def build_command(self, prompt: str, worktree: Path, *, session_id: str | None = None, timeout_seconds: int = 300) -> list[str]:
+    def build_command(self, prompt: str, worktree: Path, *, session_id: str | None = None, timeout_seconds: int = 300, **_model_options: Any) -> list[str]:
         return ["simulated", self.provider_id]
 
     def execute_simulated(self, task_id: str, prompt: str) -> AdapterResult:
