@@ -18,6 +18,18 @@ the full NEXUS workflow or either app's complete security boundary.
 - Repeating that localhost test with network disabled did not connect or modify
   the file. This does not establish safe provider operation: provider calls
   normally require network, and the complete provider/IPC setup is unverified.
+- Two independent disposable native AppContainer probes with `internetClient`
+  found outbound provider connections worked and local loopback was blocked.
+  One probe tested explicit per-file ACLs, unassigned writes and a default host
+  named pipe. The independent follow-up additionally tested a child process,
+  attempted creation, deletion, renaming and parent traversal, and launched the
+  CLI `--help` commands. These tests are narrow: authenticated sessions, full
+  process trees, all IPC channels and external relays remain unverified.
+- In one disposable AppContainer, both CLI help commands ran and their output
+  was verified. CLI login-status checks returned errors inside that container
+  (Codex exit 2; Antigravity exit 1). This does not prove that no compatible
+  authentication flow exists, but it means host sign-in cannot be assumed to
+  work in that environment. No credentials were copied or exposed in the test.
 
 Production dispatch remains blocked until an independently tested design closes
 all relevant write channels, including MCP, localhost services and agent tools.
