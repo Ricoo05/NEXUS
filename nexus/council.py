@@ -41,6 +41,21 @@ def utc_now_iso() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
+def clip_words(text: str, limit: int = 160) -> str:
+    """Shorten text to at most `limit` characters without cutting a word in half; an ellipsis marks the cut."""
+    text = (text or "").strip()
+    if len(text) <= limit:
+        return text
+    budget = max(limit - 1, 1)
+    if text[budget].isspace():
+        cut = text[:budget]
+    else:
+        space = max((i for i, ch in enumerate(text[:budget]) if ch.isspace()), default=-1)
+        # A single very long token (URL, path) has no safe boundary: hard-cut it instead of returning nothing.
+        cut = text[:space] if space >= budget // 2 else text[:budget]
+    return cut.rstrip(" \t,;:-·(/") + "…"
+
+
 def new_id(prefix: str) -> str:
     return f"{prefix}_{uuid.uuid4().hex[:12]}"
 
@@ -760,7 +775,7 @@ class Orchestrator:
         """Fail closed: a worker whose teardown failed may still hold access to the project, and the orchestrator cannot verify the
         ACLs itself, so the project refuses live runs until an operator clears it. Never silently treated as an ordinary cut outcome."""
         project_id = str(message.get("project_id") or "")
-        entry = {"provider": provider, "reason": reason[:160]}
+        entry = {"provider": provider, "reason": clip_words(reason)}
         with self._lock:
             self._cleanup_failures.setdefault(message["id"], []).append(entry)
             self._failed_quarantine.setdefault(project_id, {"since": utc_now_iso(), "message_id": message["id"], **entry})
@@ -1264,7 +1279,7 @@ class Orchestrator:
                 "provider": part["provider"], "part_id": part["part_id"], "branch": f"nexus/split/{message['id']}/{part['part_id']}",
                 "worktree": str(request.worktree) if request.worktree else None, "files": outcome.files, "diff_ref": outcome.diff_ref,
             })
-            head = (outcome.text or "").strip().splitlines()[0][:160] if (outcome.text or "").strip() else outcome.error_code or outcome.status
+            head = clip_words((outcome.text or "").strip().splitlines()[0]) if (outcome.text or "").strip() else outcome.error_code or outcome.status
             lines.append(f"- {part['part_id']} · {part['provider']} · {outcome.status} · {len(outcome.files)} file(s): {head}")
         summary = f"{len(parts)} part(s) across {', '.join(sorted({p['provider'] for p in parts}))}; " + ("all completed." if all_ok else "some parts did not complete.")
         message["diff"] = {"parts": bundle, "summary": summary}
