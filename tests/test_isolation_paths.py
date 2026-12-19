@@ -9,7 +9,19 @@ from unittest.mock import patch
 from nexus.isolation import is_safe_project_dir
 
 
+_SYSTEM_DIR_VARS = ("SYSTEMROOT", "WINDIR", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMDATA", "APPDATA", "LOCALAPPDATA")
+
+
 class ProtectedHomeTests(unittest.TestCase):
+    def setUp(self) -> None:
+        # Windows keeps its temp directory under %LOCALAPPDATA%, which is blocked on purpose. Neutralise the system-dir
+        # variables so these tests exercise only the protected-home rules, on every platform.
+        patcher = patch.dict(os.environ)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        for key in _SYSTEM_DIR_VARS:
+            os.environ.pop(key, None)
+
     def test_credential_and_state_folders_are_never_project_dirs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp).resolve()
