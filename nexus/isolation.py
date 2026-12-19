@@ -543,15 +543,25 @@ def verify_appcontainer_boundary(*, check_outbound: bool = False) -> dict:
             )
             grant_acl(child_py, sid_str, "(R)")
 
-            res = run_in_appcontainer(
-                [py_exe, str(child_py)],
-                ws,
-                profile_name=profile_name,
-                ac_sid=ac_sid,
-                sid_str=sid_str,
-                allow_internet=True,
-                timeout_seconds=25,
-            )
+            try:
+                res = run_in_appcontainer(
+                    [py_exe, "-B", str(child_py)],
+                    ws,
+                    profile_name=profile_name,
+                    ac_sid=ac_sid,
+                    sid_str=sid_str,
+                    allow_internet=True,
+                    timeout_seconds=25,
+                )
+            except PermissionError as exc:
+                res = IsolationResult(
+                    exit_code=-5,
+                    stdout="",
+                    stderr=f"Python child blocked by ACL: {exc}",
+                    timed_out=False,
+                    profile_name=profile_name,
+                    appcontainer_sid=sid_str,
+                )
             gc_res = run_in_appcontainer(
                 ["cmd.exe", "/c", f'echo HACK>> "{blocked}"'],
                 ws,
@@ -587,6 +597,8 @@ def verify_appcontainer_boundary(*, check_outbound: bool = False) -> dict:
             return {
                 "ok": ok,
                 "foreign_appcontainer_aces": foreign_aces,
+                "child_exit_code": res.exit_code,
+                "child_stderr": res.stderr[:500],
                 "child_checks": child_data,
                 "grandchild_cmd_denied": gc_res.exit_code != 0,
                 "markers": {"ipv4": m4.exists(), "ipv6": m6.exists(), "pipe": mp.exists()},
