@@ -268,7 +268,7 @@ export function App() {
           <div className="flex items-center justify-between">
             <span className="font-mono text-sm font-bold tracking-[0.2em] text-zinc-100">NEXUS</span>
             <span className="rounded-sm border border-surface-border bg-surface-2 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
-              v0.2
+              v0.3
             </span>
           </div>
           <div className="mt-1 font-mono text-[10px] text-zinc-500">CROSS-PROVIDER ORCHESTRATOR</div>
