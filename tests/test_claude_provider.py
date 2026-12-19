@@ -205,3 +205,13 @@ class ClaudeProbeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ClaudeLoggedInFlagTests(unittest.TestCase):
+    def test_logged_in_false_is_never_signed_in_even_with_subscription_method(self) -> None:
+        from nexus.providers import classify_claude_auth
+
+        auth, _ = classify_claude_auth(0, '{"loggedIn": false, "authMethod": "claude.ai"}')
+        self.assertEqual(auth, "signed_out")
+        auth, _ = classify_claude_auth(0, '{"loggedIn": true, "authMethod": "claude.ai"}')
+        self.assertEqual(auth, "signed_in")

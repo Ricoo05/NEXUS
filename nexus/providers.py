@@ -38,7 +38,7 @@ def classify_claude_auth(exit_code: int, stdout: str) -> tuple[str, dict[str, An
         if isinstance(value, str) and value:
             details[out_key] = value
     method = data.get("authMethod")
-    if exit_code != 0 or method == "none":
+    if exit_code != 0 or method == "none" or data.get("loggedIn") is False:
         return "signed_out", details
     if method == CLAUDE_SUBSCRIPTION_AUTH_METHOD:
         return "signed_in", details
