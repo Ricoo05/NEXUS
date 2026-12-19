@@ -280,3 +280,56 @@ class QuarantineApiTests(unittest.TestCase):
             self.assertEqual(client.post("/api/v1/quarantine/clear", json={"project_id": "demo"}).json(), {"project_id": "demo", "cleared": False})
             self.assertEqual(client.post("/api/v1/quarantine/clear", json={"project_id": 7}).status_code, 422)
             self.assertEqual(client.post("/api/v1/quarantine/clear", json={}, headers={"Origin": "https://evil.example"}).status_code, 403)
+
+
+class LongAnswerRunner(ScriptedRunner):
+    """Every part answers with one long line, so a fixed-width cut would land mid-word."""
+
+    LINE = ("Implemented the endpoint with validation, structured error responses, pagination support and a thorough "
+            "set of regression checks covering unicode input, oversized payloads and concurrent writers sharing one project.")
+
+    def run(self, request, emit):
+        with self._lock:
+            self.calls.append(request)
+        emit(self.LINE, "text")
+        return AgentOutcome(status="ok", text=self.LINE, duration_ms=1, files=["a.py"])
+
+
+class SummaryClippingTests(unittest.TestCase):
+    def test_clip_words_never_splits_a_word(self) -> None:
+        from nexus.council import clip_words
+        text = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda " * 6
+        for limit in (20, 37, 80, 160):
+            out = clip_words(text, limit)
+            self.assertLessEqual(len(out), limit)
+            self.assertTrue(out.endswith("…"))
+            kept = out[:-1].split()
+            self.assertTrue(all(w in text.split() for w in kept), (limit, out))
+
+    def test_clip_words_keeps_short_text_and_hard_cuts_a_single_huge_token(self) -> None:
+        from nexus.council import clip_words
+        self.assertEqual(clip_words("  short answer  "), "short answer")
+        self.assertEqual(clip_words("", 10), "")
+        out = clip_words("x" * 500, 50)
+        self.assertEqual(len(out), 50)
+        self.assertTrue(out.endswith("…"))
+
+    def test_clip_words_exact_boundary_is_not_clipped(self) -> None:
+        from nexus.council import clip_words
+        text = ("word " * 40).strip()[:159]
+        self.assertEqual(len(text), 159)
+        self.assertEqual(clip_words(text, 160), text)
+        self.assertEqual(clip_words(text + "!", 160), text + "!")  # exactly the limit: kept whole
+
+    def test_parallel_split_summary_lines_end_on_a_word_with_an_ellipsis(self) -> None:
+        orch = make(LongAnswerRunner({}))
+        thread = orch.create_thread("demo", "t")
+        accepted = orch.post_message(thread["id"], {"simulate": True, "mode": "parallel_split", "prompt": "1. add the endpoint\n2. add the tests\n3. update the docs"})
+        message = orch.wait(accepted["message_id"], timeout=20)
+        lines = [ln for ln in message["synthesis"]["text"].splitlines() if ln.startswith("- p")]
+        self.assertEqual(len(lines), 3)
+        for ln in lines:
+            body = ln.split(": ", 1)[1]
+            self.assertLessEqual(len(body), 160)
+            self.assertTrue(body.endswith("…"), body)
+            self.assertIn(body[:-1].split()[-1], [w.strip(",.") for w in LongAnswerRunner.LINE.split()])
