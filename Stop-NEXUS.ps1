@@ -1,12 +1,12 @@
 <#
 .SYNOPSIS
-  Stop the NEXUS server that Start-NEXUS.ps1 started, and clean up stale PID files.
+  Stop the NEXUS server cleanly and ensure zero orphan NEXUS processes remain on the port.
 
 .DESCRIPTION
-  Only the process recorded in .nexus\run\backend.pid is stopped, and only if its command line is a NEXUS
-  server (so a recycled PID is never killed). The whole process tree is ended, because a venv python.exe is
-  a launcher in front of the real interpreter. State lives in SQLite WAL, which is crash-safe.
-  A server NEXUS did not start itself (no PID file) is reported but never killed.
+  First stops the tracked process tree recorded in .nexus\run\backend.pid (verifying command line
+  contains 'nexus' so a recycled PID is never killed). If an untracked orphan NEXUS process is still
+  listening on -Port, verifies its command line contains 'nexus' and terminates its tree cleanly.
+  Unrelated processes on -Port are never touched.
 #>
 [CmdletBinding()]
 param([int]$Port = 8765)
@@ -26,11 +26,9 @@ if ($tracked) {
   } else {
     Write-Warning "Could not stop PID $($tracked.Id). End it from Task Manager (python.exe, command line contains 'nexus')."
   }
-} else {
-  Write-Host 'No tracked NEXUS server process is running.'
 }
 
-# Drop stale PID files (the tracked one, plus any other *.pid whose process is gone).
+# Remove stale PID files.
 Remove-NexusPidFiles -Paths $P
 if (Test-Path -LiteralPath $P.RunDir) {
   foreach ($file in @(Get-ChildItem -LiteralPath $P.RunDir -Filter '*.pid' -ErrorAction SilentlyContinue)) {
@@ -43,9 +41,31 @@ if (Test-Path -LiteralPath $P.RunDir) {
   }
 }
 
-if ((Test-NexusPort -Port $Port) -and (Get-NexusHealth -Port $Port)) {
-  Write-Warning "A NEXUS server is still answering on port $Port, but it was not started by Start-NEXUS.ps1 (no tracked PID). Stop it from the terminal that launched it."
-  exit 1
+# Clean up any verified orphan NEXUS listener still holding $Port.
+if (Test-NexusPort -Port $Port) {
+  $listeners = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess -Unique
+  foreach ($ownerPid in @($listeners)) {
+    if (-not $ownerPid) { continue }
+    $cim = Get-CimInstance -ClassName Win32_Process -Filter "ProcessId = $ownerPid" -ErrorAction SilentlyContinue
+    if ($cim -and $cim.CommandLine -and ($cim.CommandLine -match '(?i)(python|uvicorn).*nexus|nexus.*uvicorn')) {
+      Write-Host "Stopping orphan NEXUS listener (PID $ownerPid) on port $Port..." -ForegroundColor Cyan
+      if (Stop-NexusProcessTree -ProcessId ([int]$ownerPid)) {
+        $stoppedAny = $true
+      }
+    }
+  }
 }
-if (-not $stoppedAny) { Write-Host "Port $Port is free." }
+
+Start-Sleep -Milliseconds 250
+if (Test-NexusPort -Port $Port) {
+  $health = Get-NexusHealth -Port $Port
+  if ($health) {
+    Write-Warning "A NEXUS server is still answering on port $Port."
+    exit 1
+  }
+  Write-Warning "Port $Port is still occupied by a non-NEXUS process (left untouched)."
+  exit 0
+}
+if (-not $stoppedAny) { Write-Host "No NEXUS server running. Port $Port is free." }
+else { Write-Host "Port $Port is free." -ForegroundColor Green }
 exit 0

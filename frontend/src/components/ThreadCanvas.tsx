@@ -1,0 +1,316 @@
+import { useEffect, useRef, useState } from 'react';
+import { ChevronDown, ChevronRight, FileDiff, Loader2, Sparkles } from 'lucide-react';
+import { EXECUTION_MODES, modelLabel, providerDisplay } from '../models';
+import { PROVIDER_DOT } from '../providers';
+import type { FileDiffCard, ModelOption, ProviderContribution, ThreadMessage } from '../v2Types';
+import { MarkdownView } from './MarkdownView';
+
+interface Props {
+  messages: ThreadMessage[];
+  catalog: ModelOption[];
+  activeProjectName: string;
+  onUseStarter: (text: string) => void;
+  onOpenDiffInDrawer: (diff: FileDiffCard) => void;
+  onRetrySimulated?: (prompt: string) => void;
+}
+
+const STARTERS = [
+  'Audit this repository for race conditions, error-handling gaps, and test coverage.',
+  'Draft a clean refactoring plan split across backend, frontend, and verification.',
+  'Compare architectural trade-offs and propose the simplest maintainable fix.',
+];
+
+function DiffCard({ card, onOpenDrawer }: { card: FileDiffCard; onOpenDrawer: () => void }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="my-2 overflow-hidden rounded-lg border border-[#252833] bg-[#13151A]">
+      <div className="flex items-center justify-between gap-2 px-3 py-2 text-xs">
+        <button
+          type="button"
+          onClick={() => setOpen((v) => !v)}
+          className="flex min-w-0 flex-1 items-center gap-2 text-left text-zinc-200 hover:text-white"
+        >
+          {open ? <ChevronDown className="h-3.5 w-3.5 shrink-0 text-zinc-500" /> : <ChevronRight className="h-3.5 w-3.5 shrink-0 text-zinc-500" />}
+          <FileDiff className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
+          <span className="truncate font-mono text-[12px]">{card.path}</span>
+          <span className="shrink-0 font-mono text-[11px] text-emerald-400">+{card.additions}</span>
+          <span className="shrink-0 font-mono text-[11px] text-red-400">-{card.deletions}</span>
+        </button>
+        <button
+          type="button"
+          onClick={onOpenDrawer}
+          className="shrink-0 rounded px-2 py-0.5 text-[11px] text-zinc-400 transition-colors hover:bg-white/5 hover:text-zinc-100"
+        >
+          Drawer
+        </button>
+      </div>
+      {open && card.diff && (
+        <pre className="max-h-72 overflow-auto border-t border-[#20232C] bg-[#0D0F13] p-3 font-mono text-[11.5px] leading-relaxed">
+          {card.diff.split('\n').map((line, i) => {
+            const cls = line.startsWith('+') && !line.startsWith('+++')
+              ? 'bg-emerald-500/10 text-emerald-300'
+              : line.startsWith('-') && !line.startsWith('---')
+              ? 'bg-red-500/10 text-red-300'
+              : line.startsWith('@@')
+              ? 'text-sky-400'
+              : 'text-zinc-400';
+            return (
+              <div key={i} className={`px-1 ${cls}`}>
+                {line || ' '}
+              </div>
+            );
+          })}
+        </pre>
+      )}
+    </div>
+  );
+}
+
+function CompareAccordion({ contributions, catalog }: { contributions: ProviderContribution[]; catalog: ModelOption[] }) {
+  const [open, setOpen] = useState(false);
+  const [activeTab, setActiveTab] = useState<'grid' | string>('grid');
+  if (contributions.length < 2) return null;
+
+  return (
+    <div className="mt-3 rounded-lg border border-[#232630] bg-[#13151A]">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="flex w-full items-center justify-between px-3.5 py-2 text-left text-[12px] text-zinc-400 transition-colors hover:text-zinc-200"
+      >
+        <span className="flex items-center gap-2">
+          {open ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
+          <span>Compare {contributions.map((c) => providerDisplay(c.provider)).join(' · ')}</span>
+        </span>
+        <span className="font-mono text-[10.5px] text-zinc-500">{contributions.length} perspectives</span>
+      </button>
+
+      {open && (
+        <div className="border-t border-[#20232C] p-3">
+          <div className="mb-2.5 flex items-center gap-1">
+            <button
+              type="button"
+              onClick={() => setActiveTab('grid')}
+              className={`rounded-md px-2 py-1 text-[11px] transition-colors ${
+                activeTab === 'grid' ? 'bg-white/10 text-zinc-100' : 'text-zinc-400 hover:text-zinc-200'
+              }`}
+            >
+              Side-by-side
+            </button>
+            {contributions.map((c) => (
+              <button
+                key={c.provider}
+                type="button"
+                onClick={() => setActiveTab(c.provider)}
+                className={`inline-flex items-center gap-1.5 rounded-md px-2 py-1 text-[11px] transition-colors ${
+                  activeTab === c.provider ? 'bg-white/10 text-zinc-100' : 'text-zinc-400 hover:text-zinc-200'
+                }`}
+              >
+                <span className={`h-1.5 w-1.5 rounded-full ${PROVIDER_DOT[c.provider]}`} />
+                {providerDisplay(c.provider)}
+              </button>
+            ))}
+          </div>
+
+          {activeTab === 'grid' ? (
+            <div className="grid grid-cols-1 gap-2.5 md:grid-cols-3">
+              {contributions.map((c) => (
+                <div key={c.provider} className="min-w-0 rounded-md border border-[#22252E] bg-[#0F1115] p-3">
+                  <div className="mb-2 flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 text-[12px] font-medium text-zinc-200">
+                      <span className={`h-2 w-2 rounded-full ${PROVIDER_DOT[c.provider]}`} />
+                      {providerDisplay(c.provider)}
+                    </span>
+                    <span className="truncate font-mono text-[10px] text-zinc-500">
+                      {modelLabel(catalog, c.model)} · {c.effort}
+                    </span>
+                  </div>
+                  {c.error ? (
+                    <div className="text-xs text-red-300">{c.error}</div>
+                  ) : (
+                    <div className="text-[12.5px] leading-relaxed text-zinc-300">
+                      <MarkdownView content={c.content || '_No response body._'} />
+                    </div>
+                  )}
+                  {typeof c.latencyMs === 'number' && (
+                    <div className="mt-2 font-mono text-[10px] text-zinc-600">{c.latencyMs}ms</div>
+                  )}
+                </div>
+              ))}
+            </div>
+          ) : (
+            (() => {
+              const c = contributions.find((x) => x.provider === activeTab);
+              if (!c) return null;
+              return (
+                <div className="rounded-md border border-[#22252E] bg-[#0F1115] p-3.5">
+                  <div className="mb-2 flex items-center justify-between">
+                    <span className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-100">
+                      <span className={`h-2 w-2 rounded-full ${PROVIDER_DOT[c.provider]}`} />
+                      {providerDisplay(c.provider)}
+                    </span>
+                    <span className="font-mono text-[10.5px] text-zinc-500">
+                      {modelLabel(catalog, c.model)} · {c.effort}
+                      {typeof c.latencyMs === 'number' ? ` · ${c.latencyMs}ms` : ''}
+                    </span>
+                  </div>
+                  <MarkdownView content={c.error ? `**Error:** ${c.error}` : c.content || '_No response body._'} />
+                </div>
+              );
+            })()
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function ThreadCanvas({ messages, catalog, activeProjectName, onUseStarter, onOpenDiffInDrawer, onRetrySimulated }: Props) {
+  const bottomRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+  }, [messages.length, messages[messages.length - 1]?.content]);
+
+  if (messages.length === 0) {
+    return (
+      <div className="flex flex-1 flex-col items-center justify-center px-6 pb-10">
+        <div className="w-full max-w-[680px] text-center">
+          <div className="mx-auto mb-4 flex h-10 w-10 items-center justify-center rounded-xl border border-[#262932] bg-[#15181E]">
+            <Sparkles className="h-5 w-5 text-zinc-200" />
+          </div>
+          <h1 className="text-[22px] font-semibold tracking-tight text-zinc-100">
+            What should we build next?
+          </h1>
+          <p className="mt-2 text-[13.5px] text-zinc-400">
+            Claude, Antigravity, and Codex collaborating in <span className="font-medium text-zinc-200">{activeProjectName}</span>.
+          </p>
+          <div className="mt-7 grid grid-cols-1 gap-2 text-left sm:grid-cols-3">
+            {STARTERS.map((s) => (
+              <button
+                key={s}
+                type="button"
+                onClick={() => onUseStarter(s)}
+                className="rounded-xl border border-[#232630] bg-[#14161B] p-3.5 text-[12.5px] leading-relaxed text-zinc-300 transition-colors hover:border-[#343846] hover:bg-[#191C22] hover:text-zinc-100"
+              >
+                {s}
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex-1 overflow-y-auto px-4 py-6">
+      <div className="mx-auto w-full max-w-[860px] space-y-7">
+        {messages.map((msg) => {
+          if (msg.role === 'user') {
+            const modeLabel = EXECUTION_MODES.find((m) => m.id === msg.mode)?.short;
+            return (
+              <div key={msg.id} className="flex flex-col items-end">
+                <div className="max-w-[82%] rounded-2xl border border-[#272A34] bg-[#1B1E25] px-4 py-2.5 text-[14px] leading-relaxed text-zinc-100 whitespace-pre-wrap break-words">
+                  {msg.content}
+                </div>
+                <div className="mt-1 flex items-center gap-2 px-1 font-mono text-[10px] text-zinc-600">
+                  {modeLabel && <span>{modeLabel}</span>}
+                  {msg.projectId && <span>@{msg.projectId}</span>}
+                </div>
+              </div>
+            );
+          }
+
+          const thinking = (msg.contributions ?? []).filter((c) => c.status === 'thinking');
+          return (
+            <div key={msg.id} className="min-w-0">
+              {/* Quiet Live Progress Pills */}
+              {thinking.length > 0 && (
+                <div className="mb-3 flex flex-wrap items-center gap-2">
+                  {thinking.map((c) => (
+                    <span
+                      key={c.provider}
+                      className="inline-flex items-center gap-1.5 rounded-full border border-[#262932] bg-[#15181E] px-2.5 py-1 text-[11.5px] text-zinc-300"
+                    >
+                      <Loader2 className="h-3 w-3 animate-spin text-zinc-400" />
+                      <span className={`h-1.5 w-1.5 rounded-full ${PROVIDER_DOT[c.provider]}`} />
+                      <span>{providerDisplay(c.provider)}</span>
+                      <span className="font-mono text-[10.5px] text-zinc-500">
+                        {modelLabel(catalog, c.model)} · {c.effort}
+                      </span>
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              {/* Failover hops pill */}
+              {msg.failover && msg.failover.length > 0 && (
+                <div className="mb-2 flex flex-wrap gap-1.5">
+                  {msg.failover.map((h, idx) => (
+                    <span key={idx} className="rounded-full border border-amber-500/30 bg-amber-500/10 px-2.5 py-0.5 font-mono text-[10.5px] text-amber-300">
+                      failover: {h.from} → {h.to} ({h.reason})
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              {/* Simulated badge (CONTRACT.md rule: always mark simulated runs honestly) */}
+              {msg.simulated && (
+                <div className="mb-2 inline-flex rounded-full border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 font-mono text-[10px] text-sky-300">
+                  SIMULATED PREVIEW
+                </div>
+              )}
+
+              {/* Unified Combined Response */}
+              {msg.content ? (
+                <MarkdownView content={msg.content} />
+              ) : msg.streaming ? (
+                <div className="flex items-center gap-2 text-xs text-zinc-500">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" /> Synthesizing response…
+                </div>
+              ) : null}
+
+              {/* Action when backend returned 409 dispatch_unavailable */}
+              {msg.dispatchBlockedReason && onRetrySimulated && (
+                <div className="mt-2.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const prevUser = [...messages].reverse().find((m) => m.role === 'user');
+                      if (prevUser) onRetrySimulated(prevUser.content);
+                    }}
+                    className="rounded-lg border border-[#323645] bg-[#1A1D24] px-3 py-1.5 text-xs font-medium text-zinc-100 transition-colors hover:bg-[#232732]"
+                  >
+                    Run Simulated Preview
+                  </button>
+                </div>
+              )}
+
+              {/* Inline Diff Cards */}
+              {msg.diffs && msg.diffs.length > 0 && (
+                <div className="mt-3 space-y-1.5">
+                  {msg.diffs.map((d) => (
+                    <DiffCard key={d.path} card={d} onOpenDrawer={() => onOpenDiffInDrawer(d)} />
+                  ))}
+                </div>
+              )}
+
+              {/* Collapsible Compare Accordion */}
+              {!msg.streaming && msg.contributions && (msg.mode === 'council' || msg.mode === 'parallel_split') && (
+                <CompareAccordion contributions={msg.contributions} catalog={catalog} />
+              )}
+
+              {/* Subtle honest source tag */}
+              {msg.source === 'plan_fallback' && (
+                <div className="mt-2 font-mono text-[10.5px] text-zinc-600">
+                  Persisted via /api/v1/plans/submit (waiting for /api/threads council backend)
+                </div>
+              )}
+            </div>
+          );
+        })}
+        <div ref={bottomRef} />
+      </div>
+    </div>
+  );
+}

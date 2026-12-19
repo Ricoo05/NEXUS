@@ -3,88 +3,44 @@
 @tailwind utilities;
 
 @layer base {
-  body {
-    background-color: #07090d;
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    background-color: #0e0f12;
     color: #e4e4e7;
     font-family: Inter, "Segoe UI Variable Display", "Segoe UI", system-ui, -apple-system, sans-serif;
     font-feature-settings: "cv02", "cv03", "cv04", "cv11";
     -webkit-font-smoothing: antialiased;
   }
-  /* Tabular figures for SIDs, PIDs, timestamps, exit codes and stream logs. */
-  .font-mono, code, pre, kbd {
+
+  .font-mono,
+  code,
+  pre,
+  kbd {
     font-variant-numeric: tabular-nums;
   }
 
   ::-webkit-scrollbar {
-    width: 8px;
-    height: 8px;
+    width: 7px;
+    height: 7px;
   }
   ::-webkit-scrollbar-track {
-    background: #07090d;
+    background: transparent;
   }
   ::-webkit-scrollbar-thumb {
-    background: #232934;
-    border-radius: 4px;
+    background: #272a34;
+    border-radius: 999px;
   }
   ::-webkit-scrollbar-thumb:hover {
-    background: #334155;
+    background: #383d4c;
   }
-}
-
-.react-flow__node {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-}
-.react-flow__controls button {
-  background: #171b22 !important;
-  border-color: #232934 !important;
-  color: #e4e4e7 !important;
-}
-.react-flow__minimap {
-  background: #111419 !important;
-  border: 1px solid #232934;
-}
-
-/* Subtle dot-grid backdrop for the main canvas. */
-.hud-grid {
-  background-image: radial-gradient(rgba(255, 255, 255, 0.055) 1px, transparent 1px);
-  background-size: 22px 22px;
-}
-
-/* Frosted-glass panel used sparingly (docks, drawers, palette). */
-.hud-glass {
-  background: rgba(13, 17, 25, 0.82);
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
-  border: 1px solid rgba(255, 255, 255, 0.08);
-}
-
-/* Window controls and inputs inside a Tauri drag region must stay clickable. */
-[data-tauri-drag-region] button,
-[data-tauri-drag-region] input,
-[data-tauri-drag-region] select,
-[data-tauri-drag-region] a {
-  -webkit-app-region: no-drag;
-}
-
-/* React Flow chrome tuned to the HUD palette. */
-.react-flow__controls-button {
-  background: #0d1119;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-  color: #a1a1aa;
-  fill: #a1a1aa;
-}
-.react-flow__controls-button:hover {
-  background: #131925;
-}
-.react-flow__attribution {
-  background: transparent !important;
-  opacity: 0.4;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .animate-breathe,
-  .animate-indeterminate,
-  .react-flow__edge.animated path {
-    animation: none !important;
+  * {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
   }
 }

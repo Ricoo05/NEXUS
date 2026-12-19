@@ -9,13 +9,68 @@ class MockEventSource {
   close() {}
 }
 
-describe('NEXUS Command Center', () => {
+describe('NEXUS V2 Codex-style Desktop UI', () => {
   beforeEach(() => {
+    const store = new Map<string, string>();
+    vi.stubGlobal('localStorage', {
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => void store.set(k, v),
+      removeItem: (k: string) => void store.delete(k),
+      clear: () => store.clear(),
+    });
+    Element.prototype.scrollIntoView = vi.fn();
     vi.stubGlobal('EventSource', MockEventSource);
     vi.stubGlobal(
       'fetch',
-      vi.fn(async (url: string) => {
-        if (url.includes('/api/v1/status')) {
+      vi.fn(async (url: string, init?: RequestInit) => {
+        const u = String(url);
+        if (u.includes('/api/models') || u.includes('/api/threads')) {
+          return new Response(JSON.stringify({ detail: 'Not found' }), { status: 404 });
+        }
+        if (u.includes('/api/v1/plans/submit') && init?.method === 'POST') {
+          return new Response(
+            JSON.stringify({
+              dispatch_ready: false,
+              dispatch_reason: 'isolation_unavailable',
+              tasks: [
+                { id: 'demo-claude', project_id: 'default', provider: 'claude', objective: 'Architect API contract', status: 'planned', dependencies: [], priority: 50, allowed_paths: ['nexus/'], excluded_paths: [], base_sha: null, branch: null, worktree: null, retries: 0, max_retries: 2, routing_reason: 'test', verification_status: 'pending', duration_ms: 0, failover_count: 0, updated_at: '', created_at: '' },
+                { id: 'demo-agy', project_id: 'default', provider: 'antigravity', objective: 'Build UI view', status: 'planned', dependencies: [], priority: 50, allowed_paths: ['frontend/'], excluded_paths: [], base_sha: null, branch: null, worktree: null, retries: 0, max_retries: 2, routing_reason: 'test', verification_status: 'pending', duration_ms: 0, failover_count: 0, updated_at: '', created_at: '' },
+                { id: 'demo-codex', project_id: 'default', provider: 'codex', objective: 'Write tests', status: 'planned', dependencies: [], priority: 50, allowed_paths: ['tests/'], excluded_paths: [], base_sha: null, branch: null, worktree: null, retries: 0, max_retries: 2, routing_reason: 'test', verification_status: 'pending', duration_ms: 0, failover_count: 0, updated_at: '', created_at: '' },
+              ],
+            }),
+            { status: 200 }
+          );
+        }
+        if (u.includes('/api/projects')) {
+          return new Response(
+            JSON.stringify({
+              projects: [
+                {
+                  project_id: 'nexus',
+                  name: 'NEXUS',
+                  root_path: 'C:\\Projects\\NEXUS',
+                  origin_source: 'codex',
+                  git_branch: 'nexus/v2/codex-ui',
+                  git_remote: null,
+                  is_dirty: false,
+                  detected_stack: ['React', 'Python'],
+                  summary: 'Cross-provider orchestrator',
+                  worktrees: [],
+                  last_modified: null,
+                  last_active_provider: 'claude',
+                  recent_tasks: [],
+                  is_self: true,
+                  markers: [],
+                },
+              ],
+              total: 1,
+              roots: [],
+              last_scanned_at: '2026-12-19T16:00:00Z',
+            }),
+            { status: 200 }
+          );
+        }
+        if (u.includes('/api/v1/status')) {
           return new Response(
             JSON.stringify({
               schema_version: 1,
@@ -30,34 +85,77 @@ describe('NEXUS Command Center', () => {
               pending_approvals: 0,
               task_counts: { total: 0, done: 0, running: 0, queued: 0, blocked: 0 },
               providers: [
-                { id: 'claude', state: 'unknown', installed: true, authentication: 'unknown', version: 'unknown', quota: 'unknown', billing: 'unknown', paused: false, cooldown_until: null, last_error: null, last_checked_at: null },
-                { id: 'codex', state: 'unknown', installed: true, authentication: 'unknown', version: 'unknown', quota: 'unknown', billing: 'unknown', paused: false, cooldown_until: null, last_error: null, last_checked_at: null },
-                { id: 'antigravity', state: 'unknown', installed: true, authentication: 'unknown', version: 'unknown', quota: 'unknown', billing: 'unknown', paused: false, cooldown_until: null, last_error: null, last_checked_at: null },
+                { id: 'claude', state: 'available', installed: true, authentication: 'signed_in', version: '2.1.353', quota: 'unknown', billing: 'unknown', paused: false, cooldown_until: null, last_error: null, last_checked_at: null },
+                { id: 'antigravity', state: 'available', installed: true, authentication: 'signed_in', version: '1.6.1', quota: 'unknown', billing: 'unknown', paused: false, cooldown_until: null, last_error: null, last_checked_at: null },
+                { id: 'codex', state: 'available', installed: true, authentication: 'signed_in', version: '0.167.0', quota: 'unknown', billing: 'unknown', paused: false, cooldown_until: null, last_error: null, last_checked_at: null },
               ],
             }),
             { status: 200 }
           );
         }
-        return new Response(JSON.stringify({ tasks: [], projects: [], events: [], reviews: [], items: [], approvals: [], entries: [], settings: { routing_mode: 'autonomous', auto_failover: true, quota_warning_pct: 20, quota_critical_pct: 10, max_workers_per_provider: 1, retry_limit: 2, cooldown_seconds: 60, deadline_seconds: 900, review_policy: 'cross_provider', paid_api_fallback: false, pause_all: false, emergency_stop: false }, routing_modes: ['autonomous', 'balanced'], providers: [], roles: [], handoffs: [], checkpoints: [], auto_failover: true, quota_warning_pct: 20, quota_critical_pct: 10, cooldown_seconds: 60, retry_limit: 2, available: false, reason: 'none', total_tasks: 0, by_provider: {}, by_status: {}, total_duration_ms: 0, total_retries: 0, total_failovers: 0, note: '' }), { status: 200 });
+        return new Response(
+          JSON.stringify({
+            tasks: [],
+            events: [],
+            reviews: [],
+            items: [],
+            approvals: [],
+            entries: [],
+            reports: {},
+            settings: { routing_mode: 'autonomous', auto_failover: true, max_workers_per_provider: 1, retry_limit: 2, cooldown_seconds: 60, deadline_seconds: 900, review_policy: 'cross_provider', paid_api_fallback: false, pause_all: false, emergency_stop: false, provider_order: ['claude', 'antigravity', 'codex'] },
+            effective_provider_order: ['claude', 'antigravity', 'codex'],
+            routing_modes: ['autonomous', 'failover_chain'],
+            providers: [
+              { id: 'claude', state: 'available', installed: true, authentication: 'signed_in', version: '2.1.353', quota: 'unknown', billing: 'unknown', paused: false, cooldown_until: null, last_error: null, last_checked_at: null },
+              { id: 'antigravity', state: 'available', installed: true, authentication: 'signed_in', version: '1.6.1', quota: 'unknown', billing: 'unknown', paused: false, cooldown_until: null, last_error: null, last_checked_at: null },
+              { id: 'codex', state: 'available', installed: true, authentication: 'signed_in', version: '0.167.0', quota: 'unknown', billing: 'unknown', paused: false, cooldown_until: null, last_error: null, last_checked_at: null },
+            ],
+            roles: [],
+            handoffs: [],
+            checkpoints: [],
+            auto_failover: true,
+          }),
+          { status: 200 }
+        );
       })
     );
   });
 
-  it('renders fail-closed status and paid API fallback OFF', async () => {
+  it('renders clean sidebar, empty thread canvas, and right drawer closed by default', async () => {
     render(<App />);
-    expect(await screen.findByText(/FAIL-CLOSED: isolation_unavailable/i)).toBeTruthy();
-    expect(screen.getByText('NEXUS')).toBeTruthy();
-    expect(screen.getByText('OFF')).toBeTruthy();
+    expect(await screen.findByText('What should we build next?')).toBeTruthy();
+    expect(screen.getByRole('button', { name: /New Thread/i })).toBeTruthy();
+    expect(screen.getAllByText('NEXUS').length).toBeGreaterThanOrEqual(1);
+    expect(screen.queryByLabelText('System and failover drawer')).toBeNull();
   });
 
-  it('navigates to Provider Ops showing UNKNOWN quotas and Failover & Roles', async () => {
+  it('opens Model & Effort popover with all presets, models, and effort levels', async () => {
     render(<App />);
-    await screen.findByText(/FAIL-CLOSED: isolation_unavailable/i);
-    fireEvent.click(screen.getByRole('button', { name: /Provider Ops/i }));
-    expect(await screen.findByText('RUN CLI DISCOVERY')).toBeTruthy();
-    expect(screen.getAllByText('UNKNOWN').length).toBeGreaterThanOrEqual(2);
-    fireEvent.click(screen.getByRole('button', { name: /Failover & Roles/i }));
-    expect(await screen.findByText(/Dynamic Role Assignments/i)).toBeTruthy();
-    expect(screen.getByText(/ENABLED/i)).toBeTruthy();
+    await screen.findByText('What should we build next?');
+    fireEvent.click(screen.getByRole('button', { name: /Balanced/i }));
+    expect(screen.getByRole('button', { name: 'Fast' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Max Intelligence' })).toBeTruthy();
+    expect(screen.getByText(/Opus 5.5/i)).toBeTruthy();
+    expect(screen.getByText(/GPT-6.3 Astra/i)).toBeTruthy();
+    expect(screen.getByText(/Gemini 4 Neon/i)).toBeTruthy();
+    expect(screen.getByLabelText('Claude effort')).toBeTruthy();
+  });
+
+  it('opens Right Drawer from bottom status pill showing honest UNKNOWN quotas', async () => {
+    render(<App />);
+    await screen.findByText('What should we build next?');
+    fireEvent.click(screen.getByRole('button', { name: /Open system and failover status/i }));
+    expect(await screen.findByText('Failover Priority')).toBeTruthy();
+    expect(screen.getAllByText('UNKNOWN').length).toBeGreaterThanOrEqual(3);
+  });
+
+  it('submits a prompt and renders unified response with collapsible Compare accordion', async () => {
+    render(<App />);
+    await screen.findByText('What should we build next?');
+    const box = screen.getByPlaceholderText(/Ask Claude, Antigravity, and Codex/i);
+    fireEvent.change(box, { target: { value: 'Build auth check' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Send prompt' }));
+    expect(await screen.findByText(/Planned on Live Coordinator/i)).toBeTruthy();
+    expect(screen.getByRole('button', { name: /Compare Claude · Antigravity · Codex/i })).toBeTruthy();
   });
 });
