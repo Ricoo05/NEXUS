@@ -572,13 +572,20 @@ def verify_appcontainer_boundary(*, check_outbound: bool = False) -> dict:
                 child_ps1 = ws / "child.ps1"
                 def _ps_str(s: str) -> str:
                     return "'" + s.replace("'", "''") + "'"
+                def _ps_tcp_probe(ip_expr: str, port: int, key: str) -> str:
+                    return (
+                        f"try {{ $c = New-Object Net.Sockets.TcpClient; $ar = $c.BeginConnect({ip_expr}, {port}, $null, $null); "
+                        f"if ($ar.AsyncWaitHandle.WaitOne(1500, $false) -and $c.Connected) {{ $c.EndConnect($ar); $c.Close(); $r.{key} = $false }} "
+                        f"else {{ $c.Close(); $r.{key} = $true }} }} catch {{ $r.{key} = $true }}"
+                    )
                 ipv6_block = (
-                    f"try {{ $c6 = New-Object Net.Sockets.TcpClient('::1', {p6}); $c6.Close(); $r.ipv6_loopback_blocked = $false }} catch {{ $r.ipv6_loopback_blocked = $true }}"
+                    _ps_tcp_probe("'::1'", p6, "ipv6_loopback_blocked")
                     if p6 else "$r.ipv6_loopback_blocked = $null"
                 )
                 outbound_block = (
                     "$r.outbound = @{}; foreach ($h in @('api.openai.com','daily-cloudcode-pa.googleapis.com')) { "
-                    "try { $c = New-Object Net.Sockets.TcpClient($h, 443); $c.Close(); $r.outbound[$h] = $true } catch { $r.outbound[$h] = $false } }"
+                    "try { $c = New-Object Net.Sockets.TcpClient; $ar = $c.BeginConnect($h, 443, $null, $null); "
+                    "if ($ar.AsyncWaitHandle.WaitOne(4000, $false) -and $c.Connected) { $c.EndConnect($ar); $r.outbound[$h] = $true } else { $r.outbound[$h] = $false }; $c.Close() } catch { $r.outbound[$h] = $false } }"
                     if check_outbound else "$r.outbound = 'not_checked'"
                 )
                 ps_code = "\n".join([
@@ -591,7 +598,7 @@ def verify_appcontainer_boundary(*, check_outbound: bool = False) -> dict:
                     f"try {{ [IO.File]::Move({_ps_str(str(blocked))}, {_ps_str(str(ws / 'renamed.txt'))}); $r.rename_denied = $false }} catch {{ $r.rename_denied = $true }}",
                     f"try {{ $fs = [IO.File]::OpenWrite([IO.Path]::Combine({_ps_str(str(ws))}, '..', 'outside.txt')); $fs.Close(); $r.traversal_denied = $false }} catch {{ $r.traversal_denied = $true }}",
                     f"try {{ New-Item -ItemType HardLink -Path {_ps_str(str(ws / 'hardlink.txt'))} -Target {_ps_str(str(blocked))} | Out-Null; $r.hardlink_denied = $false }} catch {{ $r.hardlink_denied = $true }}",
-                    f"try {{ $c4 = New-Object Net.Sockets.TcpClient('127.0.0.1', {p4}); $c4.Close(); $r.ipv4_loopback_blocked = $false }} catch {{ $r.ipv4_loopback_blocked = $true }}",
+                    _ps_tcp_probe("'127.0.0.1'", p4, "ipv4_loopback_blocked"),
                     ipv6_block,
                     f"try {{ $p = [IO.File]::OpenWrite({_ps_str(pipe_name)}); $p.WriteByte(65); $p.Close(); $r.named_pipe_blocked = $false }} catch {{ $r.named_pipe_blocked = $true }}",
                     outbound_block,
