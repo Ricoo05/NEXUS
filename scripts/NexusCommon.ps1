@@ -213,8 +213,37 @@ function Find-NexusAppBrowser {
 
 # Open the UI as an isolated chromeless app window (Edge App Mode), returning @{ Kind; Path; Process; ProfileDir }.
 # Uses a dedicated --user-data-dir so closing NEXUS never touches personal browser tabs and we own the app process.
+# Per-install API token (same user only). Never put it on a command line or in a URL.
+function Get-NexusApiToken {
+  try {
+    $file = Join-Path $env:USERPROFILE '.nexus\runtime\api_token'
+    if (Test-Path -LiteralPath $file) { return (Get-Content -LiteralPath $file -Raw -ErrorAction Stop).Trim() }
+  } catch { }
+  return ''
+}
+
+function Get-NexusApiHeaders {
+  $token = Get-NexusApiToken
+  if ($token) { return @{ Authorization = "Bearer $token" } }
+  return @{}
+}
+
+# One-time sign-in link: a 30 second single-use nonce instead of the token. Falls back to the plain URL (the UI then asks for the token).
+function Get-NexusLoginUrl {
+  param([Parameter(Mandatory = $true)][string]$Url)
+  try {
+    $headers = Get-NexusApiHeaders
+    if ($headers.Count -eq 0) { return $Url }
+    $base = $Url.TrimEnd('/')
+    $res = Invoke-RestMethod -Method Post -Uri "$base/api/auth/nonce" -Headers $headers -TimeoutSec 3 -ErrorAction Stop
+    if ($res.nonce) { return "$base/auth/exchange?nonce=$($res.nonce)" }
+  } catch { }
+  return $Url
+}
+
 function Open-NexusApp {
   param([Parameter(Mandatory = $true)][string]$Url)
+  $Url = Get-NexusLoginUrl -Url $Url
   $browser = Find-NexusAppBrowser
   $profileDir = Join-Path $env:LOCALAPPDATA 'NEXUS\edge-app-profile'
   if (-not (Test-Path -LiteralPath $profileDir)) {

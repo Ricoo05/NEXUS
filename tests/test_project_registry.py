@@ -201,7 +201,7 @@ class RegistryApiTests(unittest.TestCase):
         self._env = mock.patch.dict(os.environ, {P.WORKSPACE_ROOTS_ENV_VAR: f"codex={self.ws}"})
         self._env.start()
         self.db = self.base / "n.sqlite3"
-        self.client = TestClient(create_app(self.db))
+        self.client = TestClient(create_app(self.db, require_auth=False))
 
     def tearDown(self) -> None:
         self._env.stop()
@@ -264,7 +264,7 @@ class RegistryApiTests(unittest.TestCase):
         self._rescan()
         shutil.rmtree(self.paths["omnis"])
         self.assertEqual(self._rescan()["total_projects"], 4)
-        restarted = TestClient(create_app(self.db))
+        restarted = TestClient(create_app(self.db, require_auth=False))
         self.assertEqual(len(restarted.get("/api/projects").json()["projects"]), 4)
 
     def test_roots_add_remove_and_validation(self) -> None:
@@ -286,7 +286,7 @@ class RegistryApiTests(unittest.TestCase):
 
     def test_removed_default_or_env_root_stays_removed_after_restart(self) -> None:
         self.assertEqual(self.client.post("/api/projects/roots", json={"action": "remove", "path": str(self.ws)}).status_code, 200)
-        restarted = TestClient(create_app(self.db))
+        restarted = TestClient(create_app(self.db, require_auth=False))
         roots = restarted.get("/api/projects/roots").json()["roots"]
         self.assertFalse(roots[0]["enabled"])
         self.assertEqual(restarted.post("/api/projects/rescan").json()["roots"], [])
@@ -336,7 +336,7 @@ class RegistryApiTests(unittest.TestCase):
         self.assertEqual(self.client.get("/").status_code, 404)
         dist = self.base / "dist"
         _write(dist / "index.html", "<html><body>NEXUS UI</body></html>")
-        client = TestClient(create_app(self.base / "s.sqlite3", frontend_dist=dist))
+        client = TestClient(create_app(self.base / "s.sqlite3", frontend_dist=dist, require_auth=False))
         self.assertIn("NEXUS UI", client.get("/").text)
         self.assertEqual(client.get("/health").json()["status"], "ok")  # API keeps priority over the SPA mount
         self.assertEqual(client.get("/api/projects").status_code, 200)
@@ -449,7 +449,7 @@ class SharedContextSyncTests(unittest.TestCase):
         self.paths = build_workspace(self.ws)
         self._env = mock.patch.dict(os.environ, {P.WORKSPACE_ROOTS_ENV_VAR: f"codex={self.ws}"})
         self._env.start()
-        self.client = TestClient(create_app(self.base / "n.sqlite3"))
+        self.client = TestClient(create_app(self.base / "n.sqlite3", require_auth=False))
         self.client.post("/api/projects/rescan")
         self.root = self.paths["finos"]
 

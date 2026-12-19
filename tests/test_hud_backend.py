@@ -50,7 +50,7 @@ class DryRunTests(unittest.TestCase):
 
     def test_endpoint_validates_input(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            client = TestClient(create_app(Path(tmp) / "a.sqlite3"))
+            client = TestClient(create_app(Path(tmp) / "a.sqlite3", require_auth=False))
             self.assertEqual(client.post("/api/v1/failover/dry-run", json={"provider_id": "gpt"}).status_code, 400)
             self.assertEqual(client.post("/api/v1/failover/dry-run", json={"provider_id": "codex", "state": "bogus"}).status_code, 400)
             ok = client.post("/api/v1/failover/dry-run", json={"provider_id": "codex"})
@@ -64,7 +64,7 @@ class AuthCheckTests(unittest.TestCase):
                "appcontainer_sid": "S-1-15-2-1", "exit_code": 0, "timed_out": False,
                "credentials_copied": False, "paid_api_env_stripped": True, "accessToken": "sk-ant-oat01-LEAK"}
         with tempfile.TemporaryDirectory() as tmp, mock.patch("nexus.auth_setup.probe_isolated_auth", return_value=raw):
-            client = TestClient(create_app(Path(tmp) / "a.sqlite3"))
+            client = TestClient(create_app(Path(tmp) / "a.sqlite3", require_auth=False))
             self.assertEqual(client.get("/api/v1/providers/auth-reports").json()["reports"], {})
             out = client.post("/api/v1/providers/auth-check").json()["reports"]
             self.assertEqual(set(out), {"claude", "antigravity", "codex"})
@@ -75,7 +75,7 @@ class AuthCheckTests(unittest.TestCase):
 
     def test_probe_failure_degrades_to_unknown(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, mock.patch("nexus.auth_setup.probe_isolated_auth", side_effect=OSError("no windows")):
-            client = TestClient(create_app(Path(tmp) / "a.sqlite3"))
+            client = TestClient(create_app(Path(tmp) / "a.sqlite3", require_auth=False))
             out = client.post("/api/v1/providers/auth-check").json()["reports"]
             for rep in out.values():
                 self.assertEqual(rep["authentication"], "unknown")

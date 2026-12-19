@@ -34,7 +34,7 @@ class GuardUnitTests(unittest.TestCase):
 class GuardHttpTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
-        self.client = TestClient(create_app(Path(self.tmp.name) / "n.sqlite3"))
+        self.client = TestClient(create_app(Path(self.tmp.name) / "n.sqlite3", require_auth=False))
         self.thread = self.client.post("/api/threads", json={"project_id": "demo", "title": "t"}).json()["id"]
 
     def tearDown(self) -> None:
@@ -274,7 +274,7 @@ class FailedTeardownTests(unittest.TestCase):
 class QuarantineApiTests(unittest.TestCase):
     def test_endpoints(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            client = TestClient(create_app(Path(tmp) / "n.sqlite3"))
+            client = TestClient(create_app(Path(tmp) / "n.sqlite3", require_auth=False))
             status = client.get("/api/v1/quarantine").json()
             self.assertEqual((status["failed"], status["pending"]), ({}, {}))
             self.assertEqual(client.post("/api/v1/quarantine/clear", json={"project_id": "demo"}).json(), {"project_id": "demo", "cleared": False})

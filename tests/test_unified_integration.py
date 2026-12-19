@@ -127,7 +127,7 @@ class UnifiedIntegrationTests(unittest.TestCase):
         from nexus.api import create_app
 
         with tempfile.TemporaryDirectory() as tmp:
-            app = create_app(Path(tmp) / "nexus.sqlite3", auto_unlock_live=False, auto_shutdown=False)
+            app = create_app(Path(tmp) / "nexus.sqlite3", auto_unlock_live=False, auto_shutdown=False, require_auth=False)
             client = TestClient(app)
             hb = client.post("/api/lifecycle/heartbeat", json={"client_id": "tab-1"})
             self.assertEqual(hb.status_code, 200)

@@ -23,6 +23,7 @@ from .planning import normalized_path
 from .projects import ALL_PROJECTS_IDS, LEDGER_CATEGORIES, infer_origin, path_key, validate_root_path
 from .router import ROUTING_MODES, parse_provider_order
 from .store import VALID_PROVIDERS, utc_now
+from .apiauth import ApiAuth, TokenAuth, install_auth_routes
 from .localguard import LocalGuard
 from .worktrees import inspect_repository
 
@@ -172,6 +173,9 @@ def create_app(
     auto_unlock_live: bool = False,
     auto_shutdown: bool = False,
     shutdown_callback: Callable[[], None] | None = None,
+    require_auth: bool = True,
+    api_token_path: Path | None = None,
+    rotate_api_token: bool = False,
 ) -> FastAPI:
     coordinator = Coordinator(database, local_tools=local_tools, provider_order=provider_order)
     # UI lifecycle tracking for single-window auto-close (grace windows avoid killing server on reload).
@@ -241,14 +245,27 @@ def create_app(
         coordinator.startup_complete = True
     failover = coordinator.failover
     app = FastAPI(title="NEXUS", version="0.3.0")
+    # Starlette stacks middleware last-added-outermost: LocalGuard -> CORS -> TokenAuth -> routes.
+    dist_for_auth = frontend_dist or (Path(os.environ["NEXUS_FRONTEND_DIST"]) if os.environ.get("NEXUS_FRONTEND_DIST") else None)
+    api_auth: ApiAuth | None = None
+    if require_auth:
+        api_auth = ApiAuth.load_or_create(api_token_path or (Path(database).parent / "api_token"), rotate=rotate_api_token)
+        app.add_middleware(TokenAuth, auth=api_auth, static_root=dist_for_auth if dist_for_auth and (Path(dist_for_auth) / "index.html").is_file() else None)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=_LOCAL_ORIGINS,
         allow_credentials=False,
         allow_methods=["GET", "POST", "PUT", "OPTIONS"],
-        allow_headers=["Content-Type", "Last-Event-ID"],
+        allow_headers=["Content-Type", "Last-Event-ID", "Authorization"],
     )
     app.add_middleware(LocalGuard)  # outermost: reject foreign Host / cross-site Origin / oversized bodies before routing
+    if api_auth is not None:
+        install_auth_routes(app, api_auth)
+    else:  # embedded/test use only; the real entry point always requires a token
+        @app.get("/api/auth/status")
+        def auth_status_open() -> dict[str, Any]:
+            return {"auth_required": False, "authenticated": True}
+    app.state.api_auth = api_auth
     from .exams import register_exam_routes
     register_exam_routes(app, coordinator.store)
 

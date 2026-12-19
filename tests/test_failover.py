@@ -133,7 +133,7 @@ class FailoverTests(unittest.TestCase):
 
     def test_live_failover_api_endpoints_and_billing_guard(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            app = create_app(Path(tmp) / "nexus.sqlite3")
+            app = create_app(Path(tmp) / "nexus.sqlite3", require_auth=False)
             cfg = uvicorn.Config(app, host="127.0.0.1", port=0, log_level="error")
             server = uvicorn.Server(cfg)
             th = threading.Thread(target=server.run, daemon=True)
