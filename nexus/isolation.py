@@ -999,6 +999,11 @@ def verify_appcontainer_boundary(*, check_outbound: bool = False, provider: str 
         profile = persistent_appcontainer_profile(f"nexus.auth.{provider}") if provider else appcontainer_profile("nexus.verify")
         with profile as (profile_name, ac_sid, sid_str):
             probe_env = build_worker_env(worker_home=tmp / "home")
+            # Pin PowerShell's module path to the system copy: inside an AppContainer on some hosts (GitHub runners) module
+            # autoload fails, which turned cmdlets such as New-Object into "not recognized" and masked real probe results.
+            _sysroot = probe_env.get("SYSTEMROOT") or os.environ.get("SYSTEMROOT")
+            if _sysroot:
+                probe_env["PSModulePath"] = str(Path(_sysroot) / "System32" / "WindowsPowerShell" / "v1.0" / "Modules")
             ws = tmp / "ws"
             ws.mkdir()
             outside = tmp / "outside.txt"

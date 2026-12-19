@@ -55,3 +55,17 @@ Provider failures are classified from diagnostics only: stderr, plain CLI lines 
 ## Prompt data fences
 
 Stored thread history and project context are placed inside `<thread_history>` and `<project_context>` fences. Any literal fence tags inside that untrusted text are rewritten so it cannot close the fence early.
+
+## Unified plugins (`nexus/plugins.py`)
+
+Workers still get no plugin, no MCP connection and no tool list of their own (`--strict-mcp-config`, empty MCP config enforced). NEXUS brokers tools instead:
+
+- **Discovery** reads only `mcpServers` / `mcp_servers` from each provider's user-level config (Claude `~/.claude.json` and `~/.claude/settings.json`, Codex `~/.codex/config.toml`, Antigravity `~/.gemini/config/mcp_config.json` and `settings.json`) plus the NEXUS-owned `<db dir>/plugins.json`. Only name, command, args and url are kept. `env`, headers and tokens are dropped and never stored or returned.
+- **Nothing starts on its own.** `GET /api/plugins` and `POST /api/plugins/rescan` read files only. A server is launched only by `POST /api/plugins/refresh` (to list its tools) or by running an approved call.
+- **Blocked:** `agent-bridge` and look-alikes, and remote (URL) servers, because they carry credentials.
+- **Every call needs its own approval.** A call is created by the operator or from a ```` ```nexus-tool ```` block in a model answer (at most 3 per message). It creates a `plugin_tool_call` approval, runs only after that approval is `approved`, runs once, and expires after 15 minutes. Arguments come from the broker's own record, never from the approval row. A server's `readOnlyHint` is shown but never skips approval. The only way to skip it is listing the exact tool in `auto_approve` in the NEXUS-owned `plugins.json`.
+- **Arguments** are validated against the tool's `inputSchema` (required keys, basic types, closed objects) and capped at 32 KB.
+- **Servers** are started without a shell, with only `PATH`/system variables (plus names explicitly allowed in `plugins.json` `env_allow`), in an empty scratch directory, with a 20 s timeout.
+- **Results** are text only, redacted and capped at 16,000 characters, and are data, not instructions.
+
+Limits: servers run with the operator's own user rights, not inside an AppContainer. Approval is the only barrier, so read each call's tool and arguments before approving. Results are not yet fed back into the conversation automatically.
