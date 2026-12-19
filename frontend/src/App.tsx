@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { MotionConfig } from 'motion/react';
 import {
   Activity,
-  AlertOctagon,
   ArrowRightLeft,
   BarChart3,
   BookOpen,
@@ -10,21 +10,29 @@ import {
   GitBranch,
   LayoutDashboard,
   Network,
-  Pause,
-  Play,
-  RefreshCw,
   ShieldAlert,
   ShieldCheck,
   SlidersHorizontal,
 } from 'lucide-react';
 import { api } from './api';
-import { PROVIDER_AUTH_COMMAND, PROVIDER_BORDER_TOP, PROVIDER_IDS, isProviderId, nextProvider, providerText } from './providers';
+import { PROVIDER_AUTH_COMMAND, PROVIDER_BORDER_TOP, PROVIDER_IDS, executionMode, isProviderId } from './providers';
+import { useEventStream } from './hooks/useEventStream';
+import { CommandPalette } from './components/CommandPalette';
+import { ComposerDock, type ComposerHandle } from './components/ComposerDock';
 import { FailoverPanel } from './components/FailoverPanel';
+import { FailoverSequencer } from './components/FailoverSequencer';
+import { HudBar } from './components/HudBar';
+import { LogDrawer } from './components/LogDrawer';
+import { ALL_PROJECTS, ProjectExplorer } from './components/ProjectExplorer';
 import { TaskGraphView } from './components/TaskGraphView';
+import { WorkloadPanel } from './components/WorkloadPanel';
+import { ViewportShell, type ViewportMode } from './components/matrix/ViewportShell';
+import { loadViewportPreference, prefersReducedMotion, saveViewportPreference, webglAvailable } from './components/matrix/webgl';
 import type {
   AnalyticsData,
   ApprovalRecord,
   AuditEntry,
+  AuthCheckReport,
   FailoverOverview,
   GitStatus,
   IsolationReport,
@@ -32,9 +40,11 @@ import type {
   NexusEvent,
   NexusSettings,
   NexusStatus,
+  ProjectIndex,
   ProjectRecord,
   ProviderId,
   ReviewRecord,
+  SyncResult,
   TaskRecord,
 } from './types';
 
@@ -71,11 +81,25 @@ export function App() {
   const [tab, setTab] = useState<TabId>('mission');
   const [status, setStatus] = useState<NexusStatus | null>(null);
   const [projects, setProjects] = useState<ProjectRecord[]>([]);
-  const [selectedProject, setSelectedProject] = useState<string>('default');
+  const [activeProject, setActiveProject] = useState<string>(ALL_PROJECTS);
+  const [projectIndex, setProjectIndex] = useState<ProjectIndex | null>(null);
+  const [rescanning, setRescanning] = useState(false);
+  const [backendOk, setBackendOk] = useState(true);
+  const [authReports, setAuthReports] = useState<Record<string, AuthCheckReport>>({});
+  const [checking, setChecking] = useState(false);
+  const [effectiveOrder, setEffectiveOrder] = useState<ProviderId[]>([...PROVIDER_IDS]);
+  const [settingOrder, setSettingOrder] = useState<ProviderId[]>([...PROVIDER_IDS]);
+  const [logOpen, setLogOpen] = useState(false);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [fitSignal, setFitSignal] = useState(0);
+  const [dryRunSignal, setDryRunSignal] = useState(0);
+  const [viewport, setViewport] = useState<ViewportMode>(
+    () => loadViewportPreference() ?? (prefersReducedMotion() || !webglAvailable() ? '2d' : '3d')
+  );
+  const composer = useRef<ComposerHandle>(null);
   const [tasks, setTasks] = useState<TaskRecord[]>([]);
   const [selectedTask, setSelectedTask] = useState<TaskRecord | null>(null);
   const [events, setEvents] = useState<NexusEvent[]>([]);
-  const [sseState, setSseState] = useState<'connecting' | 'open' | 'error'>('connecting');
   const [gitStatus, setGitStatus] = useState<GitStatus | null>(null);
   const [reviews, setReviews] = useState<ReviewRecord[]>([]);
   const [memory, setMemory] = useState<MemoryRecord[]>([]);
@@ -104,13 +128,12 @@ export function App() {
     evidence: '',
     remediation: '',
   });
-  const sseRef = useRef<EventSource | null>(null);
 
   const notify = (kind: 'error' | 'info', text: string) => setBanner({ kind, text });
 
   const refreshCore = useCallback(async () => {
     try {
-      const [st, pj, tk, ev, rv, mm, ap, sg, an, au, iso, fo] = await Promise.all([
+      const [st, pj, tk, ev, rv, mm, ap, sg, an, au, iso, fo, idx, ar] = await Promise.all([
         api.getStatus(),
         api.getProjects(),
         api.getTasks(),
@@ -123,7 +146,15 @@ export function App() {
         api.getAudit(),
         api.getIsolationStatus(false),
         api.getFailoverOverview(),
+        api.getProjectIndex().catch(() => null),
+        api.getAuthReports().catch(() => null),
       ]);
+      setBackendOk(true);
+      setProjectIndex(idx);
+      if (ar?.reports) setAuthReports(ar.reports);
+      const asIds = (v: string[] | undefined) => (v ?? []).filter(isProviderId) as ProviderId[];
+      if (asIds(sg.effective_provider_order).length) setEffectiveOrder(asIds(sg.effective_provider_order));
+      if (asIds(sg.settings.provider_order).length) setSettingOrder(asIds(sg.settings.provider_order));
       setStatus(st);
       setProjects(pj.projects);
       setTasks(tk.tasks);
@@ -138,6 +169,7 @@ export function App() {
       setIsolation(iso);
       setFailoverOverview(fo);
     } catch (err) {
+      setBackendOk(false);
       notify('error', `Backend unreachable: ${err instanceof Error ? err.message : String(err)}`);
     }
   }, []);
@@ -155,32 +187,18 @@ export function App() {
     void refreshCore();
     void refreshGit();
     const interval = window.setInterval(() => {
-      void api.getStatus().then(setStatus).catch(() => undefined);
+      void api
+        .getStatus()
+        .then((st) => {
+          setStatus(st);
+          setBackendOk(true);
+        })
+        .catch(() => setBackendOk(false));
     }, 5000);
     return () => window.clearInterval(interval);
   }, [refreshCore, refreshGit]);
 
-  useEffect(() => {
-    const es = new EventSource('/api/v1/events/stream');
-    sseRef.current = es;
-    es.onopen = () => setSseState('open');
-    es.onerror = () => setSseState('error');
-    es.addEventListener('nexus', (evt) => {
-      try {
-        const parsed = JSON.parse((evt as MessageEvent).data) as NexusEvent;
-        setEvents((prev) => {
-          if (prev.some((e) => e.id === parsed.id)) return prev;
-          return [...prev, parsed].slice(-MAX_EVENTS);
-        });
-      } catch {
-        // ignore malformed event payload
-      }
-    });
-    return () => {
-      es.close();
-      sseRef.current = null;
-    };
-  }, []);
+  const streamMode = useEventStream(setEvents, MAX_EVENTS);
 
   const filteredEvents = useMemo(
     () =>
@@ -197,21 +215,82 @@ export function App() {
     [reviews, reviewFilter]
   );
 
-  const handleMasterPrompt = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleDispatch = async () => {
     if (!promptText.trim()) return;
     try {
-      const res = await api.submitPlan(selectedProject, promptText.trim());
+      const res = await api.submitPlan(activeProject, promptText.trim());
       setPromptText('');
       notify(
         'info',
-        `Planned ${res.tasks.length} DAG tasks in coordinator ledger (dispatch remains ${res.dispatch_ready ? 'ready' : `blocked: ${res.dispatch_reason}`}).`
+        `Planned ${res.tasks.length} DAG tasks for ${activeLabel} in the coordinator ledger (dispatch remains ${res.dispatch_ready ? 'ready' : `blocked: ${res.dispatch_reason}`}).`
       );
       await refreshCore();
-      setTab('graph');
     } catch (err) {
       notify('error', err instanceof Error ? err.message : String(err));
     }
+  };
+
+  const handleRescan = async () => {
+    setRescanning(true);
+    try {
+      const report = await api.rescanProjects();
+      notify('info', `Indexed ${report.total_projects} projects across ${report.roots.length} workspace roots in ${report.duration_ms} ms.`);
+      setProjectIndex(await api.getProjectIndex());
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setRescanning(false);
+    }
+  };
+
+  const handleSync = async (id: string, dryRun: boolean): Promise<SyncResult> => {
+    const result = await api.syncProjectContext(id, dryRun);
+    if (!dryRun) {
+      notify('info', result.changed.length ? `Synced ${result.changed.join(', ')} for ${id}.` : `Shared context for ${id} was already up to date.`);
+      setProjectIndex(await api.getProjectIndex());
+    }
+    return result;
+  };
+
+  const handleRunAuthCheck = async () => {
+    setChecking(true);
+    try {
+      const res = await api.runAuthCheck();
+      setAuthReports(res.reports);
+      notify('info', 'Zero-token health check finished for claude, antigravity and codex.');
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : String(err));
+    } finally {
+      setChecking(false);
+    }
+  };
+
+  const saveOrder = async (next: ProviderId[]) => {
+    const previous = settingOrder;
+    setSettingOrder(next);
+    setEffectiveOrder(next);
+    try {
+      await api.updateSettings({ provider_order: next });
+      await refreshCore();
+    } catch (err) {
+      setSettingOrder(previous);
+      notify('error', err instanceof Error ? err.message : String(err));
+      await refreshCore();
+    }
+  };
+
+  const handleSetRouting = async (mode: string) => {
+    try {
+      const res = await api.updateSettings({ routing_mode: mode });
+      setSettings(res.settings);
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const changeViewport = (v: ViewportMode) => {
+    setViewport(v);
+    saveViewportPreference(v);
   };
 
   const handleRegisterProject = async (e: React.FormEvent) => {
@@ -261,216 +340,215 @@ export function App() {
     }
   };
 
-  return (
-    <div className="flex h-screen overflow-hidden bg-surface-0 text-zinc-100">
-      {/* Left Navigation Rail */}
-      <aside className="flex h-full w-56 shrink-0 flex-col border-r border-surface-border bg-surface-1">
-        <div className="border-b border-surface-border px-4 py-3">
-          <div className="flex items-center justify-between">
-            <span className="font-mono text-sm font-bold tracking-[0.2em] text-zinc-100">NEXUS</span>
-            <span className="rounded-sm border border-surface-border bg-surface-2 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
-              v0.3
-            </span>
-          </div>
-          <div className="mt-1 font-mono text-[10px] text-zinc-500">CROSS-PROVIDER ORCHESTRATOR</div>
-        </div>
-        <nav className="flex-1 space-y-0.5 overflow-y-auto p-2" aria-label="NEXUS navigation">
-          {NAV_ITEMS.map((item) => {
-            const Icon = item.icon;
-            const active = tab === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => {
-                  setTab(item.id);
-                  if (item.id === 'git') void refreshGit(selectedProject);
-                }}
-                className={`flex w-full items-center gap-2.5 rounded-sm px-2.5 py-1.5 text-left text-xs font-medium transition-colors ${
-                  active
-                    ? 'border border-surface-border bg-surface-2 text-zinc-100'
-                    : 'border border-transparent text-zinc-400 hover:bg-surface-2/60 hover:text-zinc-200'
-                }`}
-              >
-                <Icon className="h-3.5 w-3.5 shrink-0" />
-                <span className="truncate">{item.label}</span>
-              </button>
-            );
-          })}
-        </nav>
-        <div className="border-t border-surface-border p-3 font-mono text-[10px] text-zinc-500">
-          <div className="flex items-center justify-between">
-            <span>SSE STREAM</span>
-            <span className={sseState === 'open' ? 'text-codex' : sseState === 'error' ? 'text-red-400' : 'text-amber-400'}>
-              {sseState.toUpperCase()}
-            </span>
-          </div>
-          <div className="mt-1 flex items-center justify-between">
-            <span>PAID FALLBACK</span>
-            <span className={status?.paid_api_fallback ? 'text-red-400' : 'text-codex'}>
-              {status?.paid_api_fallback ? 'ON' : 'OFF'}
-            </span>
-          </div>
-        </div>
-      </aside>
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setPaletteOpen((v) => !v);
+      } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'j') {
+        e.preventDefault();
+        setLogOpen((v) => !v);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
 
-      {/* Main Content */}
-      <div className="flex min-w-0 flex-1 flex-col">
-        {/* Top Bar + Emergency Controls */}
-        <header className="flex flex-wrap items-center justify-between gap-3 border-b border-surface-border bg-surface-1 px-5 py-2.5">
-          <div className="flex items-center gap-3 font-mono text-xs">
-            <span
-              className={`rounded-sm border px-2 py-0.5 font-semibold ${
-                status?.dispatch_ready
-                  ? 'border-codex/50 bg-codex/10 text-codex'
-                  : 'border-amber-500/50 bg-amber-500/10 text-amber-400'
+  const providers = status?.providers ?? [];
+  const execMode = executionMode(providers);
+  const manifests = projectIndex?.projects ?? [];
+  const indexedTotal = projectIndex?.total ?? status?.projects_indexed ?? 0;
+  const activeManifest = manifests.find((m) => m.project_id === activeProject);
+  const activeLabel = activeProject === ALL_PROJECTS ? '@all-projects' : `@${activeManifest?.name ?? activeProject}`;
+  const composerProjects = useMemo(() => {
+    const known = new Set(manifests.map((m) => m.project_id));
+    return [
+      { id: ALL_PROJECTS, label: '@all-projects' },
+      ...manifests.map((m) => ({ id: m.project_id, label: `@${m.name}` })),
+      ...projects.filter((p) => !known.has(p.id)).map((p) => ({ id: p.id, label: `@${p.id}` })),
+    ];
+  }, [manifests, projects]);
+  const eligibleCount = providers.filter((p) => !p.paused && p.state !== 'quota_exhausted' && p.state !== 'auth_required' && p.state !== 'permission_blocked' && p.state !== 'offline' && (p.installed || p.state !== 'unknown')).length;
+
+  const reassign = (taskId: string, provider: ProviderId) =>
+    void api
+      .reassignTask(taskId, provider, 'manual reassignment from Command Matrix')
+      .then(() => refreshCore())
+      .catch((err) => notify('error', err instanceof Error ? err.message : String(err)));
+  const cancel = (taskId: string) =>
+    void api
+      .cancelTask(taskId)
+      .then(() => refreshCore())
+      .catch((err) => notify('error', err instanceof Error ? err.message : String(err)));
+
+  const paletteActions = {
+    dispatchNewTask: () => {
+      setTab('mission');
+      window.setTimeout(() => composer.current?.focus(), 0);
+    },
+    runHealthCheck: () => void handleRunAuthCheck(),
+    simulateFailover: () => {
+      setTab('failover');
+      setDryRunSignal((n) => n + 1);
+    },
+    toggleConsole: () => setLogOpen((v) => !v),
+    setRouting: (mode: string) => void handleSetRouting(mode),
+    promoteNextProvider: () => {
+      if (effectiveOrder.length > 1) void saveOrder([effectiveOrder[1], effectiveOrder[0], ...effectiveOrder.slice(2)]);
+    },
+    fitGraph: () => setFitSignal((n) => n + 1),
+    rescanProjects: () => void handleRescan(),
+    syncContext: () => {
+      if (activeProject === ALL_PROJECTS) {
+        notify('info', 'Select a project first, then sync its shared context.');
+        return;
+      }
+      setTab('mission');
+      void handleSync(activeProject, true)
+        .then((r) => notify('info', `Preview for ${activeProject}: ${r.files.map((f) => `${f.file} ${f.action}`).join(', ')}. Press Sync in Shared Projects to apply.`))
+        .catch((err) => notify('error', err instanceof Error ? err.message : String(err)));
+    },
+    toggleViewport: () => changeViewport(viewport === '3d' ? '2d' : '3d'),
+    viewport,
+    projects: manifests.map((m) => ({ id: m.project_id, label: m.name, origin: m.is_self ? 'nexus' : m.origin_source })),
+    switchProject: (id: string) => {
+      setActiveProject(id);
+      setTab('mission');
+    },
+    goTo: NAV_ITEMS.map((n) => ({ id: n.id, label: n.label, run: () => setTab(n.id) })),
+  };
+
+  return (
+    <MotionConfig reducedMotion="user">
+    <div className="flex h-screen flex-col overflow-hidden bg-surface-0 text-zinc-100">
+      <HudBar
+        status={status}
+        backendOk={backendOk}
+        stream={streamMode}
+        mode={execMode}
+        projectLabel={activeLabel}
+        projectCount={indexedTotal}
+        viewport={viewport}
+        onViewport={changeViewport}
+        onPalette={() => setPaletteOpen(true)}
+        onProjectPill={() => setPaletteOpen(true)}
+        onRefresh={() => void refreshCore()}
+        onControl={(a) => void handleControl(a)}
+      />
+      <div className="flex min-h-0 flex-1">
+        <nav className="flex w-12 shrink-0 flex-col items-center border-r border-surface-border bg-surface-1/90 py-2" aria-label="NEXUS navigation">
+          <div className="flex-1 space-y-1">
+            {NAV_ITEMS.map((item) => {
+              const Icon = item.icon;
+              const active = tab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  aria-label={item.label}
+                  title={item.label}
+                  aria-current={active ? 'page' : undefined}
+                  onClick={() => {
+                    setTab(item.id);
+                    if (item.id === 'git') void refreshGit(projects.some((p) => p.id === activeProject) ? activeProject : undefined);
+                  }}
+                  className={`flex h-9 w-9 items-center justify-center border transition-colors ${
+                    active ? 'border-surface-border bg-surface-2 text-zinc-100' : 'border-transparent text-zinc-500 hover:bg-surface-2/60 hover:text-zinc-200'
+                  }`}
+                >
+                  <Icon className="h-4 w-4" />
+                </button>
+              );
+            })}
+          </div>
+          <div className="pb-1 text-center font-mono text-[8px] leading-tight text-zinc-600">
+            PAID API
+            <div className={`text-[10px] font-semibold ${status?.paid_api_fallback ? 'text-red-400' : 'text-codex'}`}>
+              {status?.paid_api_fallback ? 'ON' : 'OFF'}
+            </div>
+          </div>
+        </nav>
+
+        <div className="flex min-w-0 flex-1 flex-col">
+          {banner && (
+            <div
+              role="status"
+              className={`flex items-center justify-between border-b px-4 py-1.5 font-mono text-xs ${
+                banner.kind === 'error' ? 'border-red-500/30 bg-red-500/10 text-red-300' : 'border-codex/30 bg-codex/10 text-codex'
               }`}
             >
-              {status?.dispatch_ready ? 'DISPATCH READY' : `FAIL-CLOSED: ${status?.dispatch_reason ?? 'LOADING'}`}
-            </span>
-            <span className="text-zinc-500">SOURCE: {status?.source?.toUpperCase() ?? '—'}</span>
-          </div>
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => void refreshCore()}
-              className="flex items-center gap-1 rounded-sm border border-surface-border bg-surface-2 px-2.5 py-1 font-mono text-[11px] text-zinc-300 hover:text-white"
-            >
-              <RefreshCw className="h-3 w-3" /> REFRESH
-            </button>
-            <button
-              type="button"
-              onClick={() => void handleControl('pause')}
-              className="flex items-center gap-1 rounded-sm border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 font-mono text-[11px] text-amber-300 hover:bg-amber-500/20"
-            >
-              <Pause className="h-3 w-3" /> PAUSE
-            </button>
-            <button
-              type="button"
-              onClick={() => void handleControl('resume')}
-              className="flex items-center gap-1 rounded-sm border border-codex/40 bg-codex/10 px-2.5 py-1 font-mono text-[11px] text-codex hover:bg-codex/20"
-            >
-              <Play className="h-3 w-3" /> RESUME
-            </button>
-            <button
-              type="button"
-              onClick={() => void handleControl('stop')}
-              className="flex items-center gap-1 rounded-sm border border-red-500/50 bg-red-500/10 px-2.5 py-1 font-mono text-[11px] font-semibold text-red-400 hover:bg-red-500/20"
-            >
-              <AlertOctagon className="h-3 w-3" /> E-STOP
-            </button>
-          </div>
-        </header>
+              <span>{banner.text}</span>
+              <button type="button" onClick={() => setBanner(null)} className="text-[10px] underline">
+                DISMISS
+              </button>
+            </div>
+          )}
 
-        {banner && (
-          <div
-            role="status"
-            className={`flex items-center justify-between border-b px-5 py-2 font-mono text-xs ${
-              banner.kind === 'error'
-                ? 'border-red-500/30 bg-red-500/10 text-red-300'
-                : 'border-codex/30 bg-codex/10 text-codex'
-            }`}
-          >
-            <span>{banner.text}</span>
-            <button type="button" onClick={() => setBanner(null)} className="text-[10px] underline">
-              DISMISS
-            </button>
-          </div>
-        )}
-
-        <main className="flex-1 overflow-y-auto p-5">
+          <main className={`hud-grid min-h-0 flex-1 ${tab === 'mission' ? 'overflow-hidden' : 'overflow-y-auto p-5'}`}>
           {tab === 'mission' && (
-            <div className="space-y-5">
-              <div className="grid grid-cols-2 gap-3 lg:grid-cols-5">
-                {[
-                  { label: 'TOTAL TASKS', val: status?.task_counts.total ?? 0 },
-                  { label: 'VERIFIED DONE', val: status?.task_counts.done ?? 0 },
-                  { label: 'RUNNING', val: status?.task_counts.running ?? 0 },
-                  { label: 'QUEUED', val: status?.task_counts.queued ?? 0 },
-                  { label: 'PENDING APPROVALS', val: status?.pending_approvals ?? 0 },
-                ].map((k) => (
-                  <div key={k.label} className="border border-surface-border bg-surface-1 p-3">
-                    <div className="font-mono text-[10px] text-zinc-500">{k.label}</div>
-                    <div className="mt-1 font-mono text-2xl font-semibold text-zinc-100">{k.val}</div>
-                  </div>
-                ))}
-              </div>
-
-              <div className="grid gap-4 lg:grid-cols-3">
-                <form onSubmit={handleMasterPrompt} className="border border-surface-border bg-surface-1 p-4 lg:col-span-2">
-                  <div className="mb-2 flex items-center justify-between">
-                    <h2 className="font-mono text-xs font-semibold uppercase tracking-wider text-zinc-200">
-                      Master Prompt → Deterministic DAG Planner
-                    </h2>
-                    <select
-                      aria-label="Select project"
-                      value={selectedProject}
-                      onChange={(e) => setSelectedProject(e.target.value)}
-                      className="rounded-sm border border-surface-border bg-surface-0 px-2 py-1 font-mono text-xs text-zinc-200"
-                    >
-                      <option value="default">default</option>
-                      {projects.map((p) => (
-                        <option key={p.id} value={p.id}>
-                          {p.id} ({p.name})
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  <textarea
-                    value={promptText}
-                    onChange={(e) => setPromptText(e.target.value)}
-                    placeholder="Describe the project feature or task to decompose into parallel Claude + Codex + Antigravity slices..."
-                    rows={4}
-                    className="w-full rounded-sm border border-surface-border bg-surface-0 p-2.5 font-mono text-xs text-zinc-100 placeholder:text-zinc-600 focus:border-zinc-500 focus:outline-none"
+            <div className="flex h-full min-h-0">
+              <aside className="hidden w-72 shrink-0 flex-col overflow-hidden border-r border-surface-border bg-surface-1/85 lg:flex">
+                <ProjectExplorer
+                  projects={manifests}
+                  total={indexedTotal}
+                  roots={projectIndex?.roots ?? []}
+                  active={activeProject}
+                  onActive={setActiveProject}
+                  onRescan={() => void handleRescan()}
+                  rescanning={rescanning}
+                  lastScannedAt={projectIndex?.last_scanned_at ?? null}
+                  onSync={handleSync}
+                />
+                <div className="max-h-[46%] shrink-0 overflow-y-auto">
+                  <WorkloadPanel tasks={tasks} providers={providers} authReports={authReports} onRunCheck={() => void handleRunAuthCheck()} checking={checking} />
+                </div>
+              </aside>
+              <div className="flex min-w-0 flex-1 flex-col gap-2 p-2">
+                <div className="grid shrink-0 grid-cols-5 gap-2">
+                  {[
+                    { label: 'TOTAL TASKS', val: status?.task_counts.total ?? 0 },
+                    { label: 'VERIFIED DONE', val: status?.task_counts.done ?? 0 },
+                    { label: 'RUNNING', val: status?.task_counts.running ?? 0 },
+                    { label: 'QUEUED', val: status?.task_counts.queued ?? 0 },
+                    { label: 'APPROVALS', val: status?.pending_approvals ?? 0 },
+                  ].map((k) => (
+                    <div key={k.label} className="hud-glass px-3 py-1.5">
+                      <div className="font-mono text-[9px] tracking-wider text-zinc-500">{k.label}</div>
+                      <div className="font-mono text-lg font-semibold tabular-nums leading-tight text-zinc-100">{k.val}</div>
+                    </div>
+                  ))}
+                </div>
+                <div className="min-h-0 flex-1">
+                  <ViewportShell
+                    mode={viewport}
+                    onMode={changeViewport}
+                    providers={providers}
+                    tasks={tasks}
+                    order={effectiveOrder}
+                    failover={failoverOverview}
+                    projectId={activeProject}
+                    projectLabel={activeLabel}
+                    hubLabel={`${execMode.toUpperCase()} · ${eligibleCount}/${providers.length || 3} ELIGIBLE`}
+                    dispatchReady={!!status?.dispatch_ready}
+                    dispatchReason={status?.dispatch_reason ?? 'loading'}
+                    fitSignal={fitSignal}
+                    onReassign={reassign}
+                    onCancel={cancel}
+                    selectedTask={selectedTask}
+                    onSelectTask={setSelectedTask}
                   />
-                  <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
-                    <span className="font-mono text-[10px] text-zinc-500">
-                      Decomposes deterministically with zero model tokens. Execution remains blocked until isolation & in-container auth pass.
-                    </span>
-                    <button
-                      type="submit"
-                      className="rounded-sm border border-antigravity/50 bg-antigravity/15 px-3 py-1.5 font-mono text-xs font-medium text-blue-300 hover:bg-antigravity/25"
-                    >
-                      PLAN DAG
-                    </button>
-                  </div>
-                </form>
-
-                <form onSubmit={handleRegisterProject} className="border border-surface-border bg-surface-1 p-4">
-                  <h2 className="mb-2 font-mono text-xs font-semibold uppercase tracking-wider text-zinc-200">
-                    Register Repository
-                  </h2>
-                  <div className="space-y-2">
-                    <input
-                      required
-                      value={projForm.id}
-                      onChange={(e) => setProjForm((f) => ({ ...f, id: e.target.value }))}
-                      placeholder="project-id"
-                      className="w-full rounded-sm border border-surface-border bg-surface-0 px-2 py-1.5 font-mono text-xs"
-                    />
-                    <input
-                      required
-                      value={projForm.name}
-                      onChange={(e) => setProjForm((f) => ({ ...f, name: e.target.value }))}
-                      placeholder="Display name"
-                      className="w-full rounded-sm border border-surface-border bg-surface-0 px-2 py-1.5 font-mono text-xs"
-                    />
-                    <input
-                      required
-                      value={projForm.repo_path}
-                      onChange={(e) => setProjForm((f) => ({ ...f, repo_path: e.target.value }))}
-                      placeholder="C:\path\to\repo"
-                      className="w-full rounded-sm border border-surface-border bg-surface-0 px-2 py-1.5 font-mono text-xs"
-                    />
-                    <button
-                      type="submit"
-                      className="w-full rounded-sm border border-surface-border bg-surface-2 px-3 py-1.5 font-mono text-xs text-zinc-200 hover:bg-zinc-800"
-                    >
-                      REGISTER
-                    </button>
-                  </div>
-                </form>
+                </div>
               </div>
+              <aside className="hidden w-64 shrink-0 flex-col overflow-hidden border-l border-surface-border bg-surface-1/85 xl:flex">
+                <FailoverSequencer
+                  order={effectiveOrder}
+                  providers={providers}
+                  authReports={authReports}
+                  settings={settings}
+                  onReorder={(next) => void saveOrder(next)}
+                  overridden={settingOrder.join() !== effectiveOrder.join()}
+                />
+              </aside>
             </div>
           )}
 
@@ -538,62 +616,30 @@ export function App() {
               tasks={tasks}
               onRefresh={refreshCore}
               onNotify={notify}
+              settingOrder={settingOrder}
+              effectiveOrder={effectiveOrder}
+              authReports={authReports}
+              onRunAuthCheck={handleRunAuthCheck}
+              dryRunSignal={dryRunSignal}
             />
           )}
 
           {tab === 'graph' && (
-            <div className="grid gap-4 lg:grid-cols-3">
-              <div className="lg:col-span-2">
-                <TaskGraphView tasks={tasks} selectedId={selectedTask?.id ?? null} onSelect={setSelectedTask} />
-              </div>
-              <div className="border border-surface-border bg-surface-1 p-4 font-mono text-xs">
-                <h3 className="font-semibold uppercase tracking-wider text-zinc-300">Task Inspector</h3>
-                {!selectedTask ? (
-                  <p className="mt-3 text-zinc-500">Select a node in the dependency graph to inspect details, reassign, or cancel.</p>
-                ) : (
-                  <div className="mt-3 space-y-2">
-                    <div className="font-bold text-zinc-100">{selectedTask.id}</div>
-                    <div className="text-zinc-400">{selectedTask.objective}</div>
-                    <div>Status: <span className="text-zinc-100">{selectedTask.status}</span></div>
-                    <div>Provider: <span className={providerText(selectedTask.provider)}>{selectedTask.provider}</span></div>
-                    <div>Allowed paths: <span className="text-zinc-300">{selectedTask.allowed_paths.join(', ') || 'none'}</span></div>
-                    <div>Deps: <span className="text-zinc-300">{selectedTask.dependencies.join(', ') || 'none'}</span></div>
-                    <div>Routing: <span className="text-zinc-400">{selectedTask.routing_reason || 'n/a'}</span></div>
-                    <div className="flex gap-2 pt-2">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void api
-                            .reassignTask(
-                              selectedTask.id,
-                              nextProvider(selectedTask.provider),
-                              'manual reassignment from Task Graph'
-                            )
-                            .then((t) => {
-                              setSelectedTask(t);
-                              return refreshCore();
-                            })
-                        }
-                        className="rounded-sm border border-surface-border bg-surface-2 px-2.5 py-1 text-[11px] hover:bg-zinc-800"
-                      >
-                        SWAP PROVIDER
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void api.cancelTask(selectedTask.id).then((t) => {
-                            setSelectedTask(t);
-                            return refreshCore();
-                          })
-                        }
-                        className="rounded-sm border border-red-500/40 bg-red-500/10 px-2.5 py-1 text-[11px] text-red-300 hover:bg-red-500/20"
-                      >
-                        CANCEL
-                      </button>
-                    </div>
-                  </div>
-                )}
-              </div>
+            <div className="h-[calc(100vh-9rem)] min-h-[420px]">
+              <TaskGraphView
+                tasks={tasks}
+                providers={providers}
+                handoffs={failoverOverview?.handoffs ?? []}
+                checkpoints={(failoverOverview?.checkpoints ?? []) as Array<Record<string, unknown>>}
+                dispatchReady={!!status?.dispatch_ready}
+                dispatchReason={status?.dispatch_reason ?? 'loading'}
+                selectedId={selectedTask?.id ?? null}
+                onSelect={setSelectedTask}
+                onReassign={reassign}
+                onCancel={cancel}
+                fitSignal={fitSignal}
+                className="h-full"
+              />
             </div>
           )}
 
@@ -784,7 +830,7 @@ export function App() {
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
-                  void api.createMemory({ project_id: selectedProject, ...memForm }).then(() => {
+                  void api.createMemory({ project_id: activeProject, ...memForm }).then(() => {
                     setMemForm({ category: 'decision', title: '', content: '' });
                     return refreshCore();
                   });
@@ -849,6 +895,16 @@ export function App() {
                   </div>
                 ))}
               </div>
+              <form onSubmit={handleRegisterProject} className="space-y-2 border border-surface-border bg-surface-1 p-4 md:col-span-2">
+                <div className="font-semibold uppercase text-zinc-300">Register Execution Repository</div>
+                <p className="text-zinc-500">Discovered projects are indexed read-only; registering one here makes it a repository NEXUS may create worktrees for.</p>
+                <div className="grid gap-2 md:grid-cols-4">
+                  <input required value={projForm.id} onChange={(e) => setProjForm((f) => ({ ...f, id: e.target.value }))} placeholder="project-id" className="border border-surface-border bg-surface-0 px-2 py-1.5" />
+                  <input required value={projForm.name} onChange={(e) => setProjForm((f) => ({ ...f, name: e.target.value }))} placeholder="Display name" className="border border-surface-border bg-surface-0 px-2 py-1.5" />
+                  <input required value={projForm.repo_path} onChange={(e) => setProjForm((f) => ({ ...f, repo_path: e.target.value }))} placeholder="C:\\path\\to\\repo" className="border border-surface-border bg-surface-0 px-2 py-1.5" />
+                  <button type="submit" className="border border-surface-border bg-surface-2 px-3 py-1.5 text-zinc-200 hover:bg-zinc-800">REGISTER</button>
+                </div>
+              </form>
             </div>
           )}
 
@@ -891,8 +947,26 @@ export function App() {
               </div>
             </div>
           )}
-        </main>
+          </main>
+
+          <ComposerDock
+            ref={composer}
+            prompt={promptText}
+            onPrompt={setPromptText}
+            onDispatch={() => void handleDispatch()}
+            routingMode={settings?.routing_mode}
+            onRoutingMode={(m) => void handleSetRouting(m)}
+            projects={composerProjects}
+            project={activeProject}
+            onProject={setActiveProject}
+            dispatchReady={!!status?.dispatch_ready}
+            dispatchReason={status?.dispatch_reason ?? 'loading'}
+          />
+          <LogDrawer events={events} mode={streamMode} open={logOpen} onToggle={() => setLogOpen((v) => !v)} />
+        </div>
       </div>
+      <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} actions={paletteActions} />
     </div>
+    </MotionConfig>
   );
 }

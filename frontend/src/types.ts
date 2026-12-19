@@ -34,6 +34,7 @@ export interface NexusStatus {
   pause_all: boolean;
   emergency_stop: boolean;
   pending_approvals: number;
+  projects_indexed?: number;
   task_counts: {
     total: number;
     done: number;
@@ -134,6 +135,7 @@ export interface NexusSettings {
   paid_api_fallback: boolean;
   pause_all: boolean;
   emergency_stop: boolean;
+  provider_order?: string[];
 }
 
 export interface HandoffRecord {
@@ -232,4 +234,92 @@ export interface IsolationReport {
   provider_auth_inside_container?: string;
   production_dispatch_ready?: boolean;
   note?: string;
+}
+
+/** Whitelisted, non-secret fields from `python -m nexus.auth_setup <provider> --check`. */
+export interface AuthCheckReport {
+  provider: ProviderId;
+  authentication: string;
+  profile_name?: string;
+  appcontainer_sid?: string;
+  profile_dir?: string;
+  exit_code?: number;
+  timed_out?: boolean;
+  credentials_copied?: boolean;
+  paid_api_env_stripped?: boolean;
+  installed?: boolean;
+  config_directory?: string;
+  login_expires_at?: string;
+  auth_method?: string;
+  error?: string;
+  checked_at?: string;
+}
+
+export interface DryRunPlan {
+  dry_run: true;
+  mutations: 0;
+  provider_id: ProviderId;
+  assumed_state: string;
+  routing_mode: string;
+  failover_order: ProviderId[];
+  eligible_after: ProviderId[];
+  task_plan: Array<{ task_id: string; status: string; outcome: string; target_provider: ProviderId | null; reason: string }>;
+  role_plan: Array<{ role: string; from: string | null; to: string | null }>;
+}
+
+export type Origin = 'codex' | 'antigravity' | 'claude' | 'local';
+
+export interface WorktreeInfo {
+  path: string;
+  branch: string | null;
+  is_main: boolean;
+  exists: boolean;
+}
+
+export interface ProjectManifest {
+  project_id: string;
+  name: string;
+  root_path: string;
+  origin_source: Origin;
+  git_branch: string | null;
+  git_remote: string | null;
+  is_dirty: boolean | null;
+  detected_stack: string[];
+  summary: string;
+  worktrees: WorktreeInfo[];
+  last_modified: string | null;
+  last_active_provider: string | null;
+  recent_tasks: Array<{ id: string; provider: string; status: string; objective: string }>;
+  is_self: boolean;
+  markers: string[];
+}
+
+export interface WorkspaceRoot {
+  path: string;
+  origin: Origin;
+  source: 'default' | 'env' | 'user';
+  enabled: boolean;
+  exists: boolean;
+  last_scanned_at: string | null;
+}
+
+export interface ProjectIndex {
+  projects: ProjectManifest[];
+  total: number;
+  roots: WorkspaceRoot[];
+  last_scanned_at: string | null;
+}
+
+export interface RescanReport {
+  roots: Array<{ path: string; origin: Origin; found: number; status: string; truncated: boolean }>;
+  total_projects: number;
+  duration_ms: number;
+}
+
+export interface SyncResult {
+  project_id: string;
+  dry_run: boolean;
+  agents_md_limit_bytes: number;
+  files: Array<{ file: string; action: string; reason?: string; bytes?: number }>;
+  changed: string[];
 }

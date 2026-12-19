@@ -2,6 +2,8 @@ import type {
   AnalyticsData,
   ApprovalRecord,
   AuditEntry,
+  AuthCheckReport,
+  DryRunPlan,
   FailoverOverview,
   GitStatus,
   IsolationReport,
@@ -9,15 +11,23 @@ import type {
   NexusEvent,
   NexusSettings,
   NexusStatus,
+  ProjectIndex,
   ProjectRecord,
   ProviderId,
   ProviderStatus,
+  RescanReport,
   ReviewRecord,
+  SyncResult,
   TaskRecord,
+  WorkspaceRoot,
 } from './types';
 
+/** Same-origin in the browser and Edge App Mode; the Tauri webview has its own origin so it talks to loopback. */
+export const API_BASE: string =
+  typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window ? 'http://127.0.0.1:8765' : '';
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(path, {
+  const res = await fetch(`${API_BASE}${path}`, {
     ...init,
     headers: {
       ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
@@ -38,6 +48,16 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  getHealth: () => request<{ status: string; projects_indexed: number }>('/health'),
+  getProjectIndex: (q?: string) =>
+    request<ProjectIndex>(`/api/projects${q ? `?q=${encodeURIComponent(q)}` : ''}`),
+  rescanProjects: () => request<RescanReport>('/api/projects/rescan', { method: 'POST', body: JSON.stringify({}) }),
+  getWorkspaceRoots: () => request<{ roots: WorkspaceRoot[] }>('/api/projects/roots'),
+  changeWorkspaceRoot: (action: 'add' | 'remove', path: string, origin?: string) =>
+    request<{ roots: WorkspaceRoot[] }>('/api/projects/roots', { method: 'POST', body: JSON.stringify({ action, path, origin }) }),
+  getProjectContext: (id: string) => request<Record<string, unknown>>(`/api/projects/${encodeURIComponent(id)}/context`),
+  syncProjectContext: (id: string, dry_run: boolean) =>
+    request<SyncResult>(`/api/projects/${encodeURIComponent(id)}/sync-context`, { method: 'POST', body: JSON.stringify({ dry_run }) }),
   getStatus: () => request<NexusStatus>('/api/v1/status'),
   getProjects: () => request<{ projects: ProjectRecord[] }>('/api/v1/projects'),
   createProject: (body: { id: string; name: string; repo_path: string; default_branch: string }) =>
@@ -86,7 +106,8 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ decision }),
     }),
-  getSettings: () => request<{ settings: NexusSettings; routing_modes: string[] }>('/api/v1/settings'),
+  getSettings: () =>
+    request<{ settings: NexusSettings; routing_modes: string[]; effective_provider_order?: ProviderId[] }>('/api/v1/settings'),
   updateSettings: (updates: Partial<NexusSettings>) =>
     request<{ settings: NexusSettings }>('/api/v1/settings', { method: 'PUT', body: JSON.stringify(updates) }),
   pauseAll: () => request<{ dispatch_ready: boolean; dispatch_reason: string }>('/api/v1/control/pause', { method: 'POST' }),
@@ -114,6 +135,10 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body),
     }),
+  getAuthReports: () => request<{ reports: Record<string, AuthCheckReport> }>('/api/v1/providers/auth-reports'),
+  runAuthCheck: () => request<{ reports: Record<string, AuthCheckReport> }>('/api/v1/providers/auth-check', { method: 'POST' }),
+  dryRunFailover: (provider_id: ProviderId) =>
+    request<DryRunPlan>('/api/v1/failover/dry-run', { method: 'POST', body: JSON.stringify({ provider_id }) }),
   recoverProvider: (id: ProviderId, force = false) =>
     request<{ recovered: boolean; stage?: string; reason?: string }>(`/api/v1/failover/recover/${id}${force ? '?force=true' : ''}`, {
       method: 'POST',

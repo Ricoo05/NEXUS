@@ -4,18 +4,36 @@ export default {
   theme: {
     extend: {
       fontFamily: {
-        mono: ['"JetBrains Mono"', '"Cascadia Code"', 'ui-monospace', 'SFMono-Regular', 'monospace'],
+        sans: ['Inter', '"Segoe UI Variable Display"', '"Segoe UI"', 'system-ui', '-apple-system', 'sans-serif'],
+        mono: ['"JetBrains Mono"', '"Cascadia Code"', 'Consolas', 'ui-monospace', 'SFMono-Regular', 'monospace'],
       },
       colors: {
+        // Obsidian Tactical HUD surfaces. `border` is rgba(255,255,255,0.08) flattened over the panel colour
+        // so Tailwind opacity modifiers (`border-surface-border/50`) keep working.
         surface: {
-          0: '#0b0d10',
-          1: '#111419',
-          2: '#171b22',
-          border: '#232934',
+          0: '#07090D',
+          1: '#0D1119',
+          2: '#131925',
+          border: '#20242B',
         },
-        claude: '#d97757',
-        codex: '#10a37f',
-        antigravity: '#4285f4',
+        // Provider signature accents.
+        claude: '#E08A5E',
+        antigravity: '#38BDF8',
+        codex: '#34D399',
+      },
+      keyframes: {
+        indeterminate: {
+          '0%': { transform: 'translateX(-100%)' },
+          '100%': { transform: 'translateX(250%)' },
+        },
+        breathe: {
+          '0%, 100%': { opacity: '0.35' },
+          '50%': { opacity: '0.9' },
+        },
+      },
+      animation: {
+        indeterminate: 'indeterminate 1.8s ease-in-out infinite',
+        breathe: 'breathe 2.2s ease-in-out infinite',
       },
     },
   },

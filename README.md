@@ -79,6 +79,27 @@ parent project.
   under 24 KB), makes `CLAUDE.md` import it with `@AGENTS.md`, and writes `.nexus/project-memory.json`. It never overwrites
   existing text, never touches symlinks, and never writes secrets. Nothing is synced unless you ask.
 
+## Industrial 3D Command Matrix (frontend)
+
+`frontend/` is a React 18 + Vite + Tailwind app. Layout: top command bar (project pill, routing badge, `Ctrl+K`, 3D/2D toggle) |
+left Shared Projects Explorer + workload/isolation telemetry | centre orchestration viewport | right Failover Chain Sequencer |
+bottom command composer (`Ctrl+Enter`) and a multiplexed log console.
+
+- **3D viewport** (`three` + `@react-three/fiber@8` + `drei`, lazy-loaded in its own chunk): a coordination hub and three provider cores
+  (Claude amber, Antigravity cyan, Codex emerald) joined by conduits. Core state is derived only from real backend data
+  (`components/matrix/matrixModel.ts`). A provider that was never verified is `UNKNOWN`, never `READY`.
+- **WebGL is optional.** No WebGL, a lost context, or any render error drops to the 2D tactical graph with a visible notice;
+  `prefers-reduced-motion` is honoured. Choose with the 3D/2D toggle (stored in `localStorage`).
+- **Honest telemetry.** Quota percentages and the 20% / 10% markers appear only when the provider reports real telemetry; otherwise `UNKNOWN`.
+  Isolation fields (`AppContainer SID`, `paid_api_env_stripped`, `credentials_copied`) show a real `--check` report or "not checked".
+- Dispatch stays fail-closed until the isolation boundary is verified (the composer says "plans only").
+
+```powershell
+cd frontend
+pnpm install
+pnpm typecheck; pnpm test; pnpm build   # tests mock WebGL, so they pass without a GPU
+```
+
 ## Architecture
 
 - `nexus/isolation.py` — Hardened non-admin Windows AppContainer runner & self-test (`build_worker_env` strips paid API keys by default; `System32` PowerShell fallback for CI runners)

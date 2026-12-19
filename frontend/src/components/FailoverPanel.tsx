@@ -1,26 +1,92 @@
-import { useState } from 'react';
-import { ArrowRightLeft, RefreshCw, ShieldAlert } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { ArrowRightLeft, FlaskConical, RefreshCw, ShieldAlert, ShieldCheck } from 'lucide-react';
 import { api } from '../api';
-import { PROVIDER_BORDER_TOP, PROVIDER_IDS, isProviderId, providerText } from '../providers';
-import type { FailoverOverview, ProviderId, TaskRecord } from '../types';
+import { FailoverRail } from './FailoverRail';
+import { QuotaMeter } from './QuotaMeter';
+import { SecurityPills } from './SecurityPills';
+import { PROVIDER_BORDER_TOP, PROVIDER_IDS, isProviderId, providerBadge, providerHex, providerText } from '../providers';
+import type { AuthCheckReport, DryRunPlan, FailoverOverview, ProviderId, TaskRecord } from '../types';
 
 interface Props {
   overview: FailoverOverview | null;
   tasks: TaskRecord[];
   onRefresh: () => Promise<void>;
   onNotify: (kind: 'info' | 'error', text: string) => void;
+  /** Saved `provider_order` setting and the order the running backend actually uses. */
+  settingOrder?: ProviderId[];
+  effectiveOrder?: ProviderId[];
+  authReports?: Record<string, AuthCheckReport>;
+  onRunAuthCheck?: () => Promise<void>;
+  /** Increment to run a read-only dry-run of the primary provider going down (command palette). */
+  dryRunSignal?: number;
 }
 
-export function FailoverPanel({ overview, tasks, onRefresh, onNotify }: Props) {
+export function FailoverPanel({
+  overview,
+  tasks,
+  onRefresh,
+  onNotify,
+  settingOrder,
+  effectiveOrder,
+  authReports = {},
+  onRunAuthCheck,
+  dryRunSignal = 0,
+}: Props) {
   const [selectedHandoffId, setSelectedHandoffId] = useState<string | null>(null);
   const [transferTaskId, setTransferTaskId] = useState('');
   const [transferTarget, setTransferTarget] = useState<ProviderId>('claude');
   const [outageProvider, setOutageProvider] = useState<ProviderId>('codex');
   const [outageReason, setOutageReason] = useState('User-reported subscription quota exhaustion');
+  const [dryRun, setDryRun] = useState<DryRunPlan | null>(null);
+  const [localOrder, setLocalOrder] = useState<ProviderId[]>(effectiveOrder ?? [...PROVIDER_IDS]);
+  const [checking, setChecking] = useState(false);
+
+  useEffect(() => {
+    if (settingOrder?.length) setLocalOrder(settingOrder);
+    else if (effectiveOrder?.length) setLocalOrder(effectiveOrder);
+  }, [settingOrder, effectiveOrder]);
+
+  const runDryRun = async (id: ProviderId) => {
+    try {
+      setDryRun(await api.dryRunFailover(id));
+    } catch (err) {
+      onNotify('error', err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  useEffect(() => {
+    if (dryRunSignal > 0) void runDryRun(localOrder[0] ?? 'claude');
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dryRunSignal]);
+
+  const handleReorder = async (next: ProviderId[]) => {
+    const previous = localOrder;
+    setLocalOrder(next);
+    try {
+      await api.updateSettings({ provider_order: next });
+      await onRefresh();
+      onNotify('info', `Failover order saved: ${next.join(' → ')}.`);
+    } catch (err) {
+      setLocalOrder(previous);
+      onNotify('error', err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleAuthCheck = async () => {
+    if (!onRunAuthCheck) return;
+    setChecking(true);
+    try {
+      await onRunAuthCheck();
+    } finally {
+      setChecking(false);
+    }
+  };
 
   if (!overview) {
     return (
-      <div className="border border-surface-border bg-surface-1 p-4 font-mono text-xs text-zinc-400">
+      <div role="status" aria-busy="true" className="space-y-3 border border-surface-border bg-surface-1 p-4 font-mono text-xs text-zinc-400">
+        <div className="animate-breathe h-3 w-1/3 rounded-sm bg-surface-2" />
+        <div className="animate-breathe h-20 rounded-sm bg-surface-2" />
         Loading Provider Intelligence &amp; Failover registry...
       </div>
     );
@@ -82,6 +148,13 @@ export function FailoverPanel({ overview, tasks, onRefresh, onNotify }: Props) {
 
   return (
     <div className="space-y-4 font-mono text-xs">
+      <FailoverRail
+        order={localOrder}
+        providers={overview.providers}
+        onReorder={(n) => void handleReorder(n)}
+        overridden={!!effectiveOrder && !!settingOrder && effectiveOrder.join() !== settingOrder.join()}
+      />
+
       {/* Summary Header */}
       <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
         <div className="border border-surface-border bg-surface-1 p-3">
@@ -117,14 +190,40 @@ export function FailoverPanel({ overview, tasks, onRefresh, onNotify }: Props) {
       </div>
 
       {/* Live Provider Intelligence Cards */}
-      <div className="grid gap-4 md:grid-cols-2">
+      <div className="flex items-center justify-between">
+        <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-300">Provider telemetry &amp; isolation</h3>
+        {onRunAuthCheck && (
+          <button
+            type="button"
+            onClick={() => void handleAuthCheck()}
+            disabled={checking}
+            className="inline-flex items-center gap-1.5 rounded-sm border border-surface-border bg-surface-2 px-2.5 py-1 text-[11px] text-zinc-200 hover:bg-zinc-800 disabled:opacity-50"
+          >
+            <ShieldCheck className="h-3 w-3" /> {checking ? 'CHECKING…' : 'ZERO-TOKEN HEALTH CHECK (ALL 3)'}
+          </button>
+        )}
+      </div>
+      <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
         {overview.providers.map((p) => {
           const accent = isProviderId(p.id) ? PROVIDER_BORDER_TOP[p.id] : 'border-t-zinc-600';
+          const active = tasks.some((t) => t.provider === p.id && (t.status === 'running' || t.status === 'leased'));
+          const color = providerHex(p.id);
           return (
-            <div key={p.id} className={`border border-surface-border border-t-2 ${accent} bg-surface-1 p-4`}>
+            <div
+              key={p.id}
+              className={`relative border border-surface-border border-t-2 ${accent} bg-surface-1 p-4`}
+              style={active ? { boxShadow: `0 0 20px -8px ${color}`, borderColor: `${color}66` } : undefined}
+            >
               <div className="flex items-center justify-between">
-                <span className="text-sm font-bold uppercase text-zinc-100">{p.id}</span>
-                <div className="flex gap-2">
+                <span className={`rounded-sm border px-1.5 py-0.5 text-xs font-bold uppercase ${providerBadge(p.id)}`}>{p.id}</span>
+                <div className="flex gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => void runDryRun(p.id)}
+                    className="flex items-center gap-1 rounded-sm border border-surface-border bg-surface-2 px-2 py-0.5 text-[10px] text-zinc-300 hover:text-white"
+                  >
+                    <FlaskConical className="h-3 w-3" /> DRY-RUN
+                  </button>
                   <button
                     type="button"
                     onClick={() => void handleRecover(p.id)}
@@ -134,23 +233,30 @@ export function FailoverPanel({ overview, tasks, onRefresh, onNotify }: Props) {
                   </button>
                 </div>
               </div>
+              <div className="mt-3">
+                <QuotaMeter
+                  pct={p.quota_remaining_pct}
+                  warnPct={overview.quota_warning_pct}
+                  critPct={overview.quota_critical_pct}
+                  color={color}
+                  source={p.source}
+                  confidence={p.confidence}
+                />
+              </div>
+              <div className="mt-3">
+                <SecurityPills report={authReports[p.id]} provider={p} />
+              </div>
               <dl className="mt-3 grid grid-cols-2 gap-y-1.5 text-[11px]">
                 <dt className="text-zinc-500">Availability</dt>
                 <dd className={p.state === 'quota_exhausted' || p.state === 'offline' ? 'text-red-400' : p.state === 'recovering' ? 'text-amber-300' : 'text-zinc-200'}>
                   {p.paused ? 'paused' : p.state}
                 </dd>
-                <dt className="text-zinc-500">Quota</dt>
-                <dd className="text-amber-300">
-                  {p.quota_remaining_pct != null ? `${p.quota_remaining_pct}%` : p.quota.toUpperCase()}
-                </dd>
-                <dt className="text-zinc-500">Confidence / Source</dt>
-                <dd className="text-zinc-300">{p.confidence ?? 'unknown'} / {p.source ?? 'unknown'}</dd>
                 <dt className="text-zinc-500">Rate Limit</dt>
                 <dd>{p.rate_limit_state ?? 'unknown'}</dd>
                 <dt className="text-zinc-500">Cooldown Until</dt>
-                <dd>{p.cooldown_until ?? 'none'}</dd>
+                <dd className="tabular-nums">{p.cooldown_until ?? 'none'}</dd>
                 <dt className="text-zinc-500">Reset At</dt>
-                <dd>{p.reset_at ?? 'unknown'}</dd>
+                <dd className="tabular-nums">{p.reset_at ?? 'unknown'}</dd>
                 <dt className="text-zinc-500">Recovery Stage</dt>
                 <dd>{p.recovery_stage === 1 ? 'gradual (1)' : 'normal (0)'}</dd>
                 <dt className="text-zinc-500">Last Error</dt>
@@ -160,6 +266,47 @@ export function FailoverPanel({ overview, tasks, onRefresh, onNotify }: Props) {
           );
         })}
       </div>
+
+      {dryRun && (
+        <div data-testid="dry-run-plan" className="border border-surface-border bg-surface-1 p-4">
+          <div className="mb-2 flex items-center justify-between">
+            <span className="flex items-center gap-1.5 font-semibold uppercase text-zinc-300">
+              <FlaskConical className="h-3.5 w-3.5" /> Dry-run: if <span className={providerText(dryRun.provider_id)}>{dryRun.provider_id}</span> went {dryRun.assumed_state}
+            </span>
+            <button type="button" onClick={() => setDryRun(null)} className="text-[10px] text-zinc-500 underline">DISMISS</button>
+          </div>
+          <p className="text-[10px] text-zinc-500">
+            Read-only simulation ({dryRun.mutations} mutations). Mode {dryRun.routing_mode}; eligible after: {dryRun.eligible_after.join(', ') || 'none'}.
+          </p>
+          <div className="mt-2 grid gap-3 md:grid-cols-2">
+            <div>
+              <div className="mb-1 text-[10px] uppercase text-zinc-500">Tasks</div>
+              {dryRun.task_plan.length === 0 ? (
+                <p className="text-zinc-500">No active tasks on this provider.</p>
+              ) : (
+                dryRun.task_plan.map((t) => (
+                  <div key={t.task_id} className="border-b border-surface-border/50 py-1 text-[11px]">
+                    <span className="text-zinc-200">{t.task_id}</span> →{' '}
+                    {t.target_provider ? <span className={providerText(t.target_provider)}>{t.target_provider}</span> : <span className="text-amber-300">paused (no provider)</span>}
+                  </div>
+                ))
+              )}
+            </div>
+            <div>
+              <div className="mb-1 text-[10px] uppercase text-zinc-500">Roles</div>
+              {dryRun.role_plan.length === 0 ? (
+                <p className="text-zinc-500">No role changes.</p>
+              ) : (
+                dryRun.role_plan.map((r) => (
+                  <div key={r.role} className="border-b border-surface-border/50 py-1 text-[11px]">
+                    <span className="text-zinc-400">{r.role}</span>: {r.from ?? 'unassigned'} → <span className={providerText(r.to)}>{r.to ?? 'unassigned'}</span>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Dynamic Role Matrix & Actions */}
       <div className="grid gap-4 lg:grid-cols-3">
