@@ -67,6 +67,9 @@ _PAID_API_ENV_VARS = frozenset({
 
 _COORDINATOR_SECRET_ENV_VARS = frozenset({"NEXUS_API_TOKEN", "NEXUS_API_TOKEN_FILE"})
 
+# Home sub-folders that hold credentials or coordinator state; never valid as a worker-visible project directory.
+_PROTECTED_HOME_DIRS = (".nexus", ".ssh", ".aws", ".azure", ".gnupg", ".kube", ".codex", ".claude", ".gemini", ".config/gcloud")
+
 
 def build_worker_env(
     base_env: dict[str, str] | None = None,
@@ -454,6 +457,12 @@ def is_safe_project_dir(path: Path, *, profile_root: Path | None = None) -> bool
             os.environ.get("LOCALAPPDATA"),
             str(profile_root) if profile_root is not None else None,
         ]
+        # Credential and coordinator-state folders under the home directory (this includes the local API token).
+        home = Path.home().resolve()
+        forbidden_trees.extend(str(home / name) for name in _PROTECTED_HOME_DIRS)
+        token_file = os.environ.get("NEXUS_API_TOKEN_FILE")
+        if token_file:
+            forbidden_trees.append(str(Path(token_file).resolve().parent))
         for tree in forbidden_trees:
             if not tree:
                 continue
