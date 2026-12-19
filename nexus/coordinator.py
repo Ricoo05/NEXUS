@@ -7,9 +7,12 @@ import secrets
 from typing import Any
 
 from .adapters import AntigravityAdapter, CodexAdapter, SimulatedAdapter
-from .planning import Task as PlanTask, ready_candidates, scopes_overlap
+from .events_parser import parse_provider_stream
+from .failover import FailoverController
+from .planning import Task as PlanTask, normalized_path, ready_candidates, scopes_overlap
 from .router import compute_backoff_seconds, decompose_master_prompt, next_cooldown_iso, select_provider
-from .store import Store, utc_now
+from .store import VALID_PROVIDERS, Store, utc_now
+from .worker import build_completion_artifact, collect_worktree_changes, guard_real_dispatch, verify_scope_paths
 
 
 class Coordinator:
@@ -29,6 +32,7 @@ class Coordinator:
         self.simulated_adapters = simulated_adapters or {}
         self.codex_adapter = CodexAdapter()
         self.antigravity_adapter = AntigravityAdapter(local_tools=local_tools)
+        self.failover = FailoverController(self.store)
 
     @property
     def dispatch_ready(self) -> bool:
@@ -284,6 +288,215 @@ class Coordinator:
                     )
                     outcomes.append({"task_id": tid, "provider": provider_id, "status": "blocked", "error_class": err})
         return outcomes
+
+    def guard_dispatch(self, branch: str, *, isolation_boundary_ok: bool) -> None:
+        """Enforce global stop/pause gates plus worktree branch, isolation, and in-container auth checks."""
+        settings = self.store.get_settings()
+        if settings.get("emergency_stop"):
+            raise PermissionError("emergency_stop_active: dispatch refused")
+        if settings.get("pause_all"):
+            raise PermissionError("paused_by_operator: dispatch refused")
+        guard_real_dispatch(
+            branch=branch,
+            in_container_auth_verified=self.isolation_verified_for_auth,
+            isolation_boundary_ok=isolation_boundary_ok,
+        )
+
+    def ingest_provider_stream(
+        self,
+        provider_id: str,
+        raw_stream: str,
+        *,
+        project_id: str = "default",
+        task_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Parse provider JSONL/stream-json output, persist redacted events, and react to observable outages."""
+        if provider_id not in VALID_PROVIDERS:
+            raise ValueError(f"invalid provider: {provider_id}")
+        parsed = parse_provider_stream(provider_id, raw_stream)
+        stored_events: list[dict[str, Any]] = []
+        outages: list[dict[str, Any]] = []
+        settings = self.store.get_settings()
+        auto_failover = bool(settings.get("auto_failover", True))
+
+        for ev in parsed:
+            stored = self.store.add_event(
+                f"stream.{ev.event_type}",
+                ev.message,
+                severity=ev.severity,
+                project_id=project_id,
+                task_id=task_id,
+                provider=provider_id,
+                metadata={
+                    **ev.metadata,
+                    **({"session_id": ev.session_id} if ev.session_id else {}),
+                    **({"error_class": ev.error_class} if ev.error_class else {}),
+                    **({"reset_at": ev.reset_at} if ev.reset_at else {}),
+                },
+            )
+            stored_events.append(stored)
+            if ev.event_type == "error" and ev.error_class in {
+                "quota_exhausted",
+                "rate_limited",
+                "auth_required",
+                "permission_blocked",
+            }:
+                outage = self.failover.record_outage(
+                    provider_id,
+                    state=ev.error_class,
+                    reason=ev.message,
+                    confidence="cli_observed",
+                    source="stream_event",
+                    reset_at=ev.reset_at,
+                    reconcile_tasks=auto_failover,
+                )
+                outages.append(outage)
+        return {"events": stored_events, "outages": outages}
+
+    def finalize_worktree_task(
+        self,
+        *,
+        task_id: str,
+        lease_id: str,
+        worktree: Path,
+        status: str,
+        summary: str,
+        verification: list[dict[str, str]],
+        base_sha: str | None = None,
+    ) -> dict[str, Any]:
+        """Post-run worktree diff scope check and `nexus.completion.v1` artifact builder."""
+        task = self.store.get_task(task_id)
+        if not task:
+            raise KeyError(f"unknown task: {task_id}")
+        changed = collect_worktree_changes(worktree, base_sha=base_sha)
+        scope = verify_scope_paths(
+            changed,
+            task.get("allowed_paths") or [],
+            task.get("excluded_paths") or [],
+        )
+        effective_status = status
+        effective_verification = list(verification)
+        effective_summary = summary
+        if not scope["ok"] and status == "completed":
+            effective_status = "blocked"
+            effective_summary = f"Scope violation detected before merge: {summary}"
+            effective_verification.append({"check": "scope_paths", "result": "fail"})
+        elif changed:
+            effective_verification.append({"check": "scope_paths", "result": "pass"})
+
+        artifact = build_completion_artifact(
+            task_id=task_id,
+            lease_id=lease_id,
+            status=effective_status,
+            summary=effective_summary,
+            artifacts=changed,
+            verification=effective_verification,
+        )
+        return {"scope": scope, "completion": artifact}
+
+    def import_plan_dict(self, payload: dict[str, Any]) -> list[dict[str, Any]]:
+        """Validate and persist a declarative `schema_version: 1` DAG plan JSON object."""
+        if payload.get("schema_version") != 1:
+            raise ValueError("unsupported plan schema_version; expected 1")
+        raw_tasks = payload.get("tasks")
+        if not isinstance(raw_tasks, list) or not raw_tasks:
+            raise ValueError("plan requires a non-empty tasks list")
+        project_id = str(payload.get("project_id") or "default").strip()
+        if not project_id:
+            raise ValueError("project_id cannot be empty")
+
+        plan_tasks: list[PlanTask] = []
+        validated_specs: list[dict[str, Any]] = []
+        for entry in raw_tasks:
+            if not isinstance(entry, dict):
+                raise ValueError("each task entry must be an object")
+            tid = str(entry.get("id") or "").strip()
+            provider = str(entry.get("provider") or "").strip()
+            objective = str(entry.get("objective") or "").strip()
+            if not tid or not objective:
+                raise ValueError("task requires non-empty id and objective")
+            if provider not in VALID_PROVIDERS:
+                raise ValueError(f"invalid provider for task {tid}: {provider}")
+            if self.store.get_task(tid) is not None:
+                raise ValueError(f"task id already exists: {tid}")
+            deps = tuple(str(d) for d in (entry.get("dependencies") or []))
+            allowed = tuple(normalized_path(str(p)) for p in (entry.get("allowed_paths") or []))
+            excluded = [normalized_path(str(p)) for p in (entry.get("excluded_paths") or [])]
+            if not allowed:
+                raise ValueError(f"task {tid} requires non-empty allowed_paths")
+            priority = int(entry.get("priority", 50))
+            if not (1 <= priority <= 100):
+                raise ValueError(f"task {tid} priority must be between 1 and 100")
+            plan_tasks.append(PlanTask(id=tid, project_id=project_id, provider=provider, dependencies=deps, allowed_paths=allowed))
+            validated_specs.append({
+                "id": tid,
+                "provider": provider,
+                "objective": objective,
+                "dependencies": list(deps),
+                "allowed_paths": list(allowed),
+                "excluded_paths": excluded,
+                "priority": priority,
+            })
+
+        # Reuse planning.py DAG checks (duplicate IDs, cycles, unknown dependencies, scopes).
+        ready_candidates(plan_tasks, set(VALID_PROVIDERS))
+
+        created: list[dict[str, Any]] = []
+        for spec in validated_specs:
+            task = self.store.add_task(
+                spec["id"],
+                spec["provider"],
+                spec["objective"],
+                spec["dependencies"],
+                project_id=project_id,
+                priority=spec["priority"],
+                allowed_paths=spec["allowed_paths"],
+                excluded_paths=spec["excluded_paths"],
+                routing_reason="imported from declarative plan",
+            )
+            created.append(task)
+            self.store.add_event(
+                "task.planned",
+                f"Imported task {spec['id']} -> {spec['provider']}",
+                project_id=project_id,
+                task_id=spec["id"],
+                provider=spec["provider"],
+            )
+        self.store.audit("operator", "plan.import", project_id, f"Imported {len(created)} validated tasks.")
+        return created
+
+    def export_ledger_snapshot(self) -> dict[str, Any]:
+        """Export a redacted, deterministic coordination ledger snapshot (zero credentials)."""
+        settings = self.store.get_settings()
+        return {
+            "schema_version": 1,
+            "exported_at_utc": utc_now(),
+            "dispatch_ready": self.dispatch_ready,
+            "dispatch_reason": self.dispatch_reason,
+            "paid_api_fallback": bool(settings.get("paid_api_fallback", False)),
+            "routing_mode": settings.get("routing_mode", "autonomous"),
+            "auto_failover": bool(settings.get("auto_failover", True)),
+            "providers": [
+                {
+                    "id": p["id"],
+                    "state": p["state"],
+                    "installed": p["installed"],
+                    "authentication": p["authentication"],
+                    "quota": p["quota"],
+                    "billing": p["billing"],
+                    "confidence": p.get("confidence", "unknown"),
+                    "source": p.get("source", "unknown"),
+                    "paused": p["paused"],
+                    "cooldown_until": p["cooldown_until"],
+                    "reset_at": p.get("reset_at"),
+                }
+                for p in self.store.list_providers()
+            ],
+            "roles": self.store.list_roles(),
+            "projects": self.store.list_projects(),
+            "tasks": self.store.list_tasks(),
+            "pending_approvals": len(self.store.list_approvals(status="pending")),
+        }
 
     def analytics(self) -> dict[str, Any]:
         """Only measured DB metrics; unknown quotas remain 'unknown'."""

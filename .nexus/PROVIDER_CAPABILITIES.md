@@ -1,15 +1,24 @@
-# Provider capabilities: phase 0
+# Provider Capabilities (Verified Locally on Windows)
 
-Checked locally on Windows; revalidate before production use.
+Last updated after PR #1/#2 isolation, CLI-flag, and CI verification. Revalidate before flipping production dispatch on.
 
-| Capability | Codex | Antigravity |
+| Capability | OpenAI Codex (`codex-cli`) | Google Antigravity (`agy.exe`) |
 |---|---|---|
-| Installed | CLI 0.179.0-alpha.5.1 | Desktop 2.42.0.0; CLI 1.6.1 downloaded to ignored `.nexus/runtime/tools/agy.exe`, checksum matched official manifest and Windows signature valid. It is not installed globally or added to PATH. |
-| Authentication | `codex login status` reports ChatGPT sign-in; exact billing/remaining quota unknown | Local `agy login --status` reports Google OAuth sign-in; plan and billing unknown |
-| Non-interactive | `codex exec`; `--json`; resume/fork documented by installed help | Local help confirms `-p`, JSON/stream-JSON, resume and `--no-server`; an authenticated execution is not yet tested |
-| Cancellation | Local process termination is possible; provider-side cancellation semantics unverified | Unverified locally |
-| Quota | Remaining quota unknown; no unsupported percentages | Remaining quota unknown; local help lists `usage`, exact reporting not tested |
-| Billing | ChatGPT login does not itself prove zero incremental credits; fail closed until budget policy verified | API or cloud billing configuration unknown; no fallback |
-| Isolation | Windows MXC bounded commands verified; full-process test passed two-file test, but unrestricted host IPC can bypass boundary | Desktop process/backend, MCP and all file-edit paths unverified |
+| Installed | `0.179.0-alpha.5.1` on PATH | Desktop app installed; signed CLI `1.6.1` staged in gitignored `.nexus/runtime/tools/agy.exe` (SHA-512 & Windows signature verified). Not on global PATH. |
+| Host Authentication | `codex login status` reports ChatGPT sign-in (user later reported subscription credits exhausted; tracked as `confidence: user_reported`, `source: user_report` until CLI confirms) | `agy.exe login --status` reports Google OAuth sign-in on host |
+| In-Container Authentication | **UNVERIFIED** — inside AppContainer, `codex login status` exits `2` (host `~/.codex` intentionally unreachable). Official candidate: `codex login --device-auth` | **UNVERIFIED** — inside AppContainer, `agy.exe login --status` exits `1` (host `~/.gemini` intentionally unreachable). Official candidate: `agy.exe login --no-browser` |
+| Non-interactive Flags (from `--help`) | `codex exec -C <dir> --sandbox workspace-write --json`, `codex mcp add` | `-p`, `--no-server` (embedded server, avoids shared host IPC), `--sandbox`, `--settings <json\|path>`, `--output-format text\|json\|stream-json`, `--input-format stream-json`, `--json-schema`, `--conversation/-r/--resume`, `-c/--continue`, `--print-timeout` |
+| ACP Mode (from `acp --help`) | N/A | `--process-per-session`, `--include-default-customizations=false` (excludes host MCP plugins like `agent-bridge`), `--app-data-dir`, `--gemini-dir`, `--sandbox`, `--stdio` |
+| Streaming Parser | `nexus/events_parser.py` (`parse_codex_jsonl_line`) drops `reasoning` items and redacts secrets | `nexus/events_parser.py` (`parse_antigravity_stream_line`) drops `thought`/`thinking`/`reasoning` deltas and redacts secrets |
+| Cancellation | Local process termination supported; server-side cancellation semantics unverified | Local process termination supported; server-side cancellation semantics unverified |
+| Quota Reporting | **`unknown`** — no verified numeric remaining-credit API; no fabricated percentages | **`unknown`** — `agy.exe usage --json` flag exists, exact remaining quota fields unverified |
+| Billing & Paid APIs | Separately billed API fallback **disabled by default** (`paid_api_fallback: false`, HTTP `403` + approval queue) | `google-antigravity` Python SDK defaults to `GEMINI_API_KEY`/Vertex (not consumer OAuth); **not installed / disabled by default** |
+| Isolation Boundary | MXC blocks file writes & host named pipes, **but** with `network.enabled=true` allowed direct TCP `127.0.0.1` loopback helper. Replaced by non-admin Windows AppContainer (`S-1-15-3-1` only) | Non-admin Windows AppContainer (`S-1-15-3-1` only, inherited capability SIDs stripped via `icacls /inheritance:r`) launches `agy.exe --version`/`--help` (`RC=0`), blocks loopback IPv4/IPv6, named pipes, unassigned file ops, and grandchild `cmd.exe` writes, while reaching HTTPS `:443` |
 
-Sources: [Codex non-interactive](https://developers.openai.com/codex/noninteractive/), [Codex plans and credits](https://help.openai.com/en/articles/11369540-using-codex-with-your-chatgpt-plan), [Antigravity headless](https://antigravity.google/docs/cli/headless/), [Antigravity authentication](https://antigravity.google/docs/install/?tab=cli), [Antigravity usage](https://antigravity.google/docs/cli/commands/usage/). Documentation describes potential support, not proof of installed or authorized operation.
+## Fail-Closed Policy
+
+- `dispatch_ready` remains **`false`** (`dispatch_reason: "isolation_unavailable"`) until both providers complete interactive official sign-in inside isolated AppContainer profiles without copying host credentials.
+- Never run `--dangerously-skip-permissions` or `--dangerously-bypass-approvals-and-sandbox`.
+- Never fabricate token-to-subscription-credit conversions or hidden model reasoning.
+
+Sources: [Codex non-interactive](https://developers.openai.com/codex/noninteractive/), [Codex plans and credits](https://help.openai.com/en/articles/11369540-using-codex-with-your-chatgpt-plan), [Antigravity headless](https://antigravity.google/docs/cli/headless/), [Antigravity authentication](https://antigravity.google/docs/install/?tab=cli), [Antigravity usage](https://antigravity.google/docs/cli/commands/usage/).

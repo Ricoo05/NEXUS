@@ -12,7 +12,6 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
 from .coordinator import Coordinator
-from .failover import FailoverController
 from .isolation import verify_appcontainer_boundary
 from .planning import normalized_path
 from .router import ROUTING_MODES
@@ -37,6 +36,13 @@ class ProjectCreate(BaseModel):
 class MasterPromptRequest(BaseModel):
     project_id: str = Field(default="default", min_length=1, max_length=64)
     prompt: str = Field(min_length=1, max_length=4000)
+
+
+class PlanImportRequest(BaseModel):
+    schema_version: int = 1
+    project_id: str = Field(default="default", min_length=1, max_length=64)
+    description: str | None = Field(default=None, max_length=500)
+    tasks: list[dict[str, Any]] = Field(min_length=1, max_length=100)
 
 
 class TaskCreate(BaseModel):
@@ -118,7 +124,7 @@ class OutageReportRequest(BaseModel):
 
 def create_app(database: Path, *, local_tools: Path | None = None) -> FastAPI:
     coordinator = Coordinator(database, local_tools=local_tools)
-    failover = FailoverController(coordinator.store)
+    failover = coordinator.failover
     app = FastAPI(title="NEXUS", version="0.3.0")
     app.add_middleware(
         CORSMiddleware,
@@ -196,6 +202,23 @@ def create_app(database: Path, *, local_tools: Path | None = None) -> FastAPI:
             "dispatch_reason": coordinator.dispatch_reason,
             "tasks": tasks,
         }
+
+    @app.post("/api/v1/plans/import")
+    def import_plan(body: PlanImportRequest) -> dict[str, Any]:
+        try:
+            tasks = coordinator.import_plan_dict(body.model_dump())
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "schema_version": 1,
+            "dispatch_ready": coordinator.dispatch_ready,
+            "dispatch_reason": coordinator.dispatch_reason,
+            "tasks": tasks,
+        }
+
+    @app.get("/api/v1/ledger/export")
+    def export_ledger() -> dict[str, Any]:
+        return coordinator.export_ledger_snapshot()
 
     @app.get("/api/v1/tasks")
     def tasks(project_id: str | None = Query(default=None)) -> dict[str, Any]:
