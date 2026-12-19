@@ -396,6 +396,7 @@ export function Composer({
           <div className="flex min-w-0 flex-wrap items-center gap-1.5">
             <button
               type="button"
+              aria-expanded={openMenu === 'mode'}
               onClick={() => setOpenMenu((m) => (m === 'mode' ? null : 'mode'))}
               className="inline-flex items-center gap-1 rounded-full border border-nx-line2 bg-nx-hi px-2.5 py-1 text-[11.5px] font-medium text-zinc-200 transition-colors hover:border-nx-line3 hover:bg-nx-hover"
             >
@@ -405,6 +406,7 @@ export function Composer({
 
             <button
               type="button"
+              aria-expanded={openMenu === 'models'}
               onClick={() => setOpenMenu((m) => (m === 'models' ? null : 'models'))}
               className="inline-flex items-center gap-1.5 rounded-full border border-nx-line2 bg-nx-hi px-2.5 py-1 text-[11.5px] text-zinc-300 transition-colors hover:border-nx-line3 hover:bg-nx-hover"
             >
@@ -414,6 +416,7 @@ export function Composer({
 
             <button
               type="button"
+              aria-expanded={openMenu === 'project'}
               onClick={() => setOpenMenu((m) => (m === 'project' ? null : 'project'))}
               className="inline-flex items-center gap-1 rounded-full border border-nx-line2 bg-transparent px-2.5 py-1 font-mono text-[11px] text-zinc-400 transition-colors hover:border-nx-line3 hover:bg-white/[0.04] hover:text-zinc-200"
             >

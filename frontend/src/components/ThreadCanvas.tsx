@@ -41,6 +41,7 @@ function DiffCard({ card, onOpenDrawer }: { card: FileDiffCard; onOpenDrawer: ()
       <div className="flex items-center justify-between gap-2 px-3 py-2 text-xs">
         <button
           type="button"
+          aria-expanded={open}
           onClick={() => setOpen((v) => !v)}
           className="flex min-w-0 flex-1 items-center gap-2 text-left text-zinc-200 hover:text-white"
         >
@@ -89,6 +90,7 @@ function CompareAccordion({ contributions, catalog }: { contributions: ProviderC
     <div className="mt-3 rounded-lg border border-nx-line2 bg-nx-panel">
       <button
         type="button"
+        aria-expanded={open}
         onClick={() => setOpen((v) => !v)}
         className="flex w-full items-center justify-between px-3.5 py-2 text-left text-[12px] text-zinc-400 transition-colors hover:text-zinc-200"
       >
@@ -324,9 +326,20 @@ export function ThreadCanvas({ messages, catalog, activeProjectName, onUseStarte
                 </div>
               )}
 
-              {/* Unobtrusive Adaptive Routing, Fresh Topic & Consensus Badges */}
-              {(msg.topic?.fresh_context || msg.routing || (!msg.streaming && (msg.consensus || msg.hedged))) && (
+              {/* Unobtrusive Adaptive Routing, Unified Providers, Fresh Topic & Consensus Badges */}
+              {(msg.topic?.fresh_context || msg.routing || (!msg.streaming && (msg.consensus || msg.hedged || (msg.synthesisBasis && msg.synthesisBasis.length >= 2)))) && (
                 <div className="mb-2 flex flex-wrap items-center gap-1.5 font-mono text-[10.5px] text-zinc-400">
+                  {!msg.streaming && msg.synthesisBasis && msg.synthesisBasis.length >= 2 && (
+                    <span className="inline-flex items-center gap-1.5 rounded-full border border-nx-line2 bg-nx-panel px-2 py-0.5 text-zinc-200">
+                      <span className="text-zinc-400">unified from</span>
+                      {msg.synthesisBasis.map((pid) => (
+                        <span key={pid} className="inline-flex items-center gap-1">
+                          {isProviderId(pid) && <span className={`h-1.5 w-1.5 rounded-full ${PROVIDER_DOT[pid]}`} />}
+                          <span>{displayProviderName(pid)}</span>
+                        </span>
+                      ))}
+                    </span>
+                  )}
                   {msg.topic?.fresh_context && (
                     <>
                       <span
