@@ -59,15 +59,17 @@ class Wave4IsolationAndAuthTests(unittest.TestCase):
                 out_json.write_text("", encoding="utf-8")
                 ps1 = ws / "dump_env.ps1"
                 ps_out = str(out_json).replace("'", "''")
+                # Build JSON directly without ConvertTo-Json so the test does not depend on
+                # PSModulePath auto-loading inside the stripped AppContainer environment.
                 ps1.write_text(
-                    "$o = @{ "
-                    "openai = $env:OPENAI_API_KEY; "
-                    "gemini = $env:GEMINI_API_KEY; "
-                    "codex_home = $env:CODEX_HOME; "
-                    "userprofile = $env:USERPROFILE; "
-                    "marker = $env:NEXUS_ENV_MARKER "
-                    "}\n"
-                    f"[IO.File]::WriteAllText('{ps_out}', ($o | ConvertTo-Json -Compress))\n",
+                    "$ErrorActionPreference = 'Stop'\n"
+                    "function JsonVal($v) { if ($null -eq $v) { 'null' } else { '\"' + (($v -replace '\\\\', '\\\\') -replace '\"', '\\\"') + '\"' } }\n"
+                    "$json = '{\"openai\":' + (JsonVal $env:OPENAI_API_KEY)"
+                    " + ',\"gemini\":' + (JsonVal $env:GEMINI_API_KEY)"
+                    " + ',\"codex_home\":' + (JsonVal $env:CODEX_HOME)"
+                    " + ',\"userprofile\":' + (JsonVal $env:USERPROFILE)"
+                    " + ',\"marker\":' + (JsonVal $env:NEXUS_ENV_MARKER) + '}'\n"
+                    f"[IO.File]::WriteAllText('{ps_out}', $json, [Text.UTF8Encoding]::new($false))\n",
                     encoding="utf-8",
                 )
                 harden_directory_acl(tmp, sid_str, grant="(RX)")
