@@ -11,6 +11,10 @@ the full NEXUS workflow or either app's complete security boundary.
   localhost service. That host service successfully modified the file the
   sandboxed process was not permitted to write. This is an escape through a
   cooperating more-privileged service, not an MXC file-permission bypass.
+- Enabling the Codex network proxy and configuring an OpenAI domain allowlist
+  did not block a direct localhost connection in this MXC test; the host service
+  again changed the unassigned file. Do not rely on this proxy configuration as
+  the missing local-service boundary.
 - Repeating that localhost test with network disabled did not connect or modify
   the file. This does not establish safe provider operation: provider calls
   normally require network, and the complete provider/IPC setup is unverified.
