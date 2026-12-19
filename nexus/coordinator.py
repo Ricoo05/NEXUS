@@ -8,6 +8,8 @@ import threading
 from typing import Any
 
 from .adapters import AntigravityAdapter, ClaudeAdapter, CodexAdapter, SimulatedAdapter
+from . import model_catalog
+from .council import CliRunner, Gate, InMemoryThreadStore, Launcher, Orchestrator, SimulatedRunner, ThreadStore
 from .events_parser import parse_provider_stream
 from .failover import FailoverController
 from . import projects as projects_mod
@@ -54,6 +56,13 @@ class Coordinator:
         self.failover = FailoverController(self.store, provider_order)
         self._scan_lock = threading.Lock()
         projects_mod.ensure_declared_roots(self.store)
+        # Combined-intelligence engine. Real worker launch needs a launcher from the verified isolation layer;
+        # until one is installed (``install_launcher``) live runs are refused and only simulated runs work.
+        self.thread_store: ThreadStore = InMemoryThreadStore()
+        self.catalog = model_catalog.load_catalog()
+        self.flag_support: dict[str, dict[str, bool]] = {}
+        self._launcher: Launcher | None = None
+        self._orchestrator: Orchestrator | None = None
 
     @property
     def provider_order(self) -> tuple[str, ...]:
@@ -116,6 +125,62 @@ class Coordinator:
         if not self.simulated_adapters and not self.isolation_verified_for_auth:
             return "isolation_unavailable"
         return "ready"
+
+    # --- models, threads, council ------------------------------------------------------------------------------------
+    def provider_health_view(self) -> dict[str, dict[str, Any]]:
+        out: dict[str, dict[str, Any]] = {}
+        for p in self.store.list_providers():
+            out[p["id"]] = {
+                "installed": bool(p.get("installed")), "authentication": p.get("authentication", "unknown"),
+                "state": p.get("state", "unknown"), "quota": p.get("quota", "unknown"), "billing": p.get("billing", "unknown"),
+            }
+        return out
+
+    def models_payload(self) -> dict[str, Any]:
+        return model_catalog.models_payload(self.catalog, health=self.provider_health_view(), verified_flags=self.flag_support)
+
+    def install_launcher(self, launcher: Launcher | None) -> None:
+        """Hook for the isolation layer: a callable that runs an argv inside the verified task-scoped OS boundary."""
+        self._launcher = launcher
+        self._orchestrator = None
+
+    def probe_cli_flags(self) -> dict[str, dict[str, bool] | None]:
+        """Zero-token: ``<cli> --help`` per provider, to learn which model/effort flags the installed CLI really has."""
+        results: dict[str, dict[str, bool] | None] = {}
+        for provider, adapter in self.adapters.items():
+            support = model_catalog.probe_cli_flags(provider, getattr(adapter, "executable", None))
+            results[provider] = support
+            if support is not None:
+                self.flag_support[provider] = support
+        self._orchestrator = None
+        return results
+
+    def _council_gate(self) -> Gate:
+        if self._launcher is not None and self.dispatch_ready:
+            return Gate(True, "ready")
+        return Gate(False, self.dispatch_reason if not self.dispatch_ready else "runner_unavailable")
+
+    def _thread_project_context(self, project_id: str) -> str:
+        try:
+            return projects_mod.render_context_prompt(self.project_context(project_id))
+        except Exception:  # noqa: BLE001 - advisory only; an unknown project must not break a thread
+            return ""
+
+    @property
+    def orchestrator(self) -> Orchestrator:
+        if self._orchestrator is None:
+            live = CliRunner(self.adapters, self._launcher, flag_support=self.flag_support) if self._launcher is not None else None
+            self._orchestrator = Orchestrator(
+                self.thread_store,
+                live_runner=live,
+                sim_runner=SimulatedRunner(),
+                catalog=self.catalog,
+                provider_order=lambda: self.provider_order,
+                eligible=lambda: set(self.eligible_provider_ids()),
+                gate=self._council_gate,
+                project_context=self._thread_project_context,
+            )
+        return self._orchestrator
 
     def refresh_providers(self) -> list[dict[str, Any]]:
         """Run redacted CLI discovery without calling models or exposing credentials."""
