@@ -38,6 +38,18 @@ _PAID_API_ENV_VARS = frozenset({
     "ANTHROPIC_API_KEY",
     "AZURE_OPENAI_API_KEY",
     "CODEX_ACCESS_TOKEN",
+    # Claude Code: anything that would override the isolated subscription (claude.ai) login,
+    # route to a gateway, or inject a host-held token into the worker.
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
+    "ANTHROPIC_PROFILE",
+    "ANTHROPIC_FOUNDRY_API_KEY",
+    "ANTHROPIC_FOUNDRY_AUTH_TOKEN",
+    "AWS_BEARER_TOKEN_BEDROCK",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
 })
 
 
@@ -62,6 +74,7 @@ def build_worker_env(
             sub.mkdir(parents=True, exist_ok=True)
         home_str = str(resolved)
         src["CODEX_HOME"] = home_str
+        src["CLAUDE_CONFIG_DIR"] = home_str
         src["HOME"] = home_str
         src["USERPROFILE"] = home_str
         src["APPDATA"] = str(roaming)

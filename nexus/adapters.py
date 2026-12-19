@@ -1,4 +1,4 @@
-"""Standardized provider adapters for Codex CLI, Antigravity CLI, and CI simulation."""
+"""Standardized provider adapters for Claude Code, Codex CLI, Antigravity CLI, and CI simulation."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -9,7 +9,7 @@ import subprocess
 from typing import Any, Protocol
 
 from .isolation import build_worker_env
-from .providers import discover
+from .providers import discover, find_claude_executable
 from .redaction import redact_text
 
 
@@ -182,6 +182,100 @@ class AntigravityAdapter:
 
     def classify_error(self, returncode: int, output: str) -> str:
         return classify_cli_error(returncode, output)
+
+
+_CLAUDE_QUOTA_MARKERS = (
+    "usage limit reached",
+    "hit your limit",
+    "limit reached",
+    "limit will reset",
+    "credit balance is too low",
+    "exceeded your current quota",
+    "insufficient_quota",
+    "quota",
+)
+_CLAUDE_AUTH_MARKERS = (
+    "not logged in",
+    "please run /login",
+    "run claude auth login",
+    "invalid api key",
+    "oauth token has expired",
+    "authentication_error",
+    "unauthorized",
+)
+
+
+def classify_claude_error(returncode: int, output: str) -> str:
+    """Map real Claude Code failures to NEXUS error classes; unknown text stays `runtime_error`."""
+    text = (output or "").casefold()
+    if returncode == 124 or "timed out" in text:
+        return "timeout"
+    if any(marker in text for marker in _CLAUDE_QUOTA_MARKERS):
+        return "quota_exhausted"
+    if "rate_limit_error" in text or "rate limit" in text or "too many requests" in text or "overloaded" in text:
+        return "rate_limited"
+    if any(marker in text for marker in _CLAUDE_AUTH_MARKERS):
+        return "auth_required"
+    return classify_cli_error(returncode, output)
+
+
+class ClaudeAdapter:
+    """Official Claude Code CLI adapter: subscription login only, paid API env stripped.
+
+    Billing and quota stay `unknown`: Claude Code exposes no verified programmatic remaining-quota
+    figure, so failover relies on real rate-limit / quota-exhaustion errors, never on invented numbers.
+    """
+
+    provider_id = "claude"
+    simulated = False
+
+    def __init__(self, executable: str | None = None, profile_root: Path | None = None):
+        self.executable = executable or find_claude_executable()
+        self.profile_root = profile_root
+
+    def health(self) -> dict[str, Any]:
+        return discover("claude", profile_root=self.profile_root)
+
+    def login_command(self) -> list[str]:
+        """Official interactive subscription sign-in (never `--console`, which bills an API account)."""
+        exe = self.executable or "claude"
+        return [exe, "auth", "login"]
+
+    def build_command(
+        self,
+        prompt: str,
+        worktree: Path,
+        *,
+        session_id: str | None = None,
+        timeout_seconds: int = 300,
+    ) -> list[str]:
+        if not self.executable:
+            raise FileNotFoundError("claude CLI not installed")
+        cmd = [
+            self.executable,
+            "-p",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--permission-mode",
+            "acceptEdits",
+            "--max-turns",
+            "40",
+        ]
+        if session_id:
+            cmd.extend(["--resume", session_id])
+        cmd.append(prompt)
+        return cmd
+
+    def worker_env(self, worker_home: Path | None = None, *, allow_paid_api_env: bool = False) -> dict[str, str]:
+        return build_worker_env(worker_home=worker_home, allow_paid_api_env=allow_paid_api_env)
+
+    def collect_usage(self) -> UsageObservation:
+        # No verified programmatic quota/billing telemetry: report unknown rather than guessing.
+        return UsageObservation(provider=self.provider_id, quota="unknown", billing="unknown", source="not_exposed")
+
+    def classify_error(self, returncode: int, output: str) -> str:
+        return classify_claude_error(returncode, output)
 
 
 class SimulatedAdapter:

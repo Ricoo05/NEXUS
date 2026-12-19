@@ -1,10 +1,12 @@
 """Official interactive auth helper for isolated AppContainer profiles.
 
-NEVER extracts, copies, or inspects OAuth tokens or credential files.
+NEVER copies, reads, inspects, or logs tokens from host or AppContainer profiles.
+Each official CLI keeps its own OAuth token inside its isolated profile directory.
 Prints exact commands, checks isolated login status, or launches the provider's
-official interactive login flow (`codex login --device-auth` or
-`agy.exe login --no-browser`) directly inside a dedicated persistent Windows
-AppContainer profile with sanitized environment variables (no paid API keys).
+official interactive login flow (`codex login --device-auth`,
+`agy.exe login --no-browser` or `claude auth login`) directly inside a dedicated
+persistent Windows AppContainer profile with sanitized environment variables
+(no paid API keys).
 """
 from __future__ import annotations
 
@@ -14,10 +16,16 @@ import os
 from pathlib import Path
 import shutil
 import sys
-import tempfile
 from typing import Any
 
-from .providers import find_claude_executable, find_codex_executable
+from .providers import (
+    CLAUDE_SUBSCRIPTION_AUTH_METHOD,
+    SUPPORTED_PROVIDERS,
+    classify_claude_auth,
+    default_profile_root,
+    find_claude_executable,
+    find_codex_executable,
+)
 from .isolation import (
     build_worker_env,
     find_foreign_appcontainer_aces,
@@ -26,11 +34,6 @@ from .isolation import (
     persistent_appcontainer_profile,
     run_in_appcontainer,
 )
-
-
-def default_profile_root() -> Path:
-    base = Path(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir())
-    return base / "NEXUS" / "auth-profiles"
 
 
 def _resolve_executable(
@@ -46,7 +49,22 @@ def _resolve_executable(
     if provider == "antigravity":
         candidate = (local_tools / "agy.exe") if local_tools is not None else None
         return str(candidate) if candidate is not None and candidate.is_file() else (shutil.which("agy") or "agy.exe")
+    if provider == "claude":
+        return find_claude_executable() or "claude"
     raise ValueError(f"unknown provider: {provider}")
+
+
+
+_STATUS_ARGS = {
+    "codex": ["login", "status"],
+    "antigravity": ["login", "--status"],
+    "claude": ["auth", "status"],
+}
+_LOGIN_ARGS = {
+    "codex": ["login", "--device-auth"],
+    "antigravity": ["login", "--no-browser"],
+    "claude": ["auth", "login"],
+}
 
 
 def get_official_auth_instructions(
@@ -67,6 +85,19 @@ def get_official_auth_instructions(
                 "Never copy host ~/.codex credentials."
             ),
         }
+    if provider == "claude":
+        return {
+            "provider": "claude",
+            "command": [exe, "auth", "login"],
+            "flow": "subscription_oauth",
+            "profile_name": "nexus.auth.claude",
+            "note": (
+                "Run with --launch to authenticate inside a persistent Windows AppContainer "
+                "with CLAUDE_CONFIG_DIR pointed at the worker's dedicated directory and paid "
+                "API environment variables stripped. Sign in with your Claude subscription "
+                "(never --console). Never copy host ~/.claude credentials."
+            ),
+        }
     return {
         "provider": "antigravity",
         "command": [exe, "login", "--no-browser"],
@@ -81,7 +112,9 @@ def get_official_auth_instructions(
     }
 
 
-def _classify_auth_result(exit_code: int, stdout: str, stderr: str) -> str:
+def _classify_auth_result(exit_code: int, stdout: str, stderr: str, provider: str | None = None) -> str:
+    if provider == "claude":
+        return classify_claude_auth(exit_code, stdout)[0]
     output = (stdout + "\n" + stderr).casefold()
     if "not logged in" in output or "not signed in" in output:
         return "signed_out"
@@ -120,7 +153,7 @@ def probe_isolated_auth(
             "credentials_copied": False,
         }
 
-    status_args = ["login", "status"] if provider == "codex" else ["login", "--status"]
+    status_args = _STATUS_ARGS[provider]
     root = profile_root or default_profile_root()
     with persistent_appcontainer_profile(f"nexus.auth.{provider}") as (profile_name, ac_sid, sid_str):
         profile_dir, foreign = _prepare_profile_dir(provider, root, sid_str)
@@ -157,8 +190,12 @@ def probe_isolated_auth(
                 "launch_error": str(exc),
                 "credentials_copied": False,
             }
-        auth = _classify_auth_result(res.exit_code, res.stdout, res.stderr)
-        return {
+        extra: dict[str, Any] = {}
+        if provider == "claude":
+            auth, extra = classify_claude_auth(res.exit_code, res.stdout)
+        else:
+            auth = _classify_auth_result(res.exit_code, res.stdout, res.stderr)
+        report = {
             "provider": provider,
             "profile_name": profile_name,
             "appcontainer_sid": sid_str,
@@ -169,6 +206,8 @@ def probe_isolated_auth(
             "credentials_copied": False,
             "paid_api_env_stripped": True,
         }
+        report.update(extra)
+        return report
 
 
 def launch_isolated_login(
@@ -185,7 +224,7 @@ def launch_isolated_login(
     if not exe_path.is_file():
         print(f"Executable not found: {exe}", file=sys.stderr)
         return 2
-    login_args = ["login", "--device-auth"] if provider == "codex" else ["login", "--no-browser"]
+    login_args = _LOGIN_ARGS[provider]
     root = profile_root or default_profile_root()
     with persistent_appcontainer_profile(f"nexus.auth.{provider}") as (profile_name, ac_sid, sid_str):
         profile_dir, foreign = _prepare_profile_dir(provider, root, sid_str)
@@ -212,7 +251,7 @@ def launch_isolated_login(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("provider", choices=["codex", "antigravity"])
+    parser.add_argument("provider", choices=list(SUPPORTED_PROVIDERS))
     parser.add_argument("--local-tools", type=Path, default=None)
     parser.add_argument("--executable", type=str, default=None)
     parser.add_argument("--profile-root", type=Path, default=None)

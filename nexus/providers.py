@@ -1,11 +1,52 @@
 """Read-only provider CLI discovery; never invokes a model or exposes output."""
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
-from typing import Iterable, Mapping
+import tempfile
+from typing import Any, Iterable, Mapping
+
+SUPPORTED_PROVIDERS = ("claude", "antigravity", "codex")  # default failover order
+# `claude auth status` reports `authMethod`; only the subscription login is acceptable.
+CLAUDE_SUBSCRIPTION_AUTH_METHOD = "claude.ai"
+
+
+def default_profile_root(env: Mapping[str, str] | None = None) -> Path:
+    base = (os.environ if env is None else env).get("LOCALAPPDATA") or tempfile.gettempdir()
+    return Path(base) / "NEXUS" / "auth-profiles"
+
+
+def classify_claude_auth(exit_code: int, stdout: str) -> tuple[str, dict[str, Any]]:
+    """Classify `claude auth status` from its JSON plus exit code (never from free text).
+
+    Returns (authentication, details). Only whitelisted, non-secret fields are surfaced; the raw
+    CLI output is never returned, stored, or logged.
+    """
+    try:
+        data = json.loads((stdout or "").strip())
+    except (ValueError, TypeError):
+        data = None
+    if not isinstance(data, dict):
+        return "unknown", {}
+    details: dict[str, Any] = {}
+    for src_key, out_key in (("configDirectory", "config_directory"), ("loginExpiresAt", "login_expires_at")):
+        value = data.get(src_key)
+        if isinstance(value, str) and value:
+            details[out_key] = value
+    method = data.get("authMethod")
+    if exit_code != 0 or method == "none":
+        return "signed_out", details
+    if method == CLAUDE_SUBSCRIPTION_AUTH_METHOD:
+        return "signed_in", details
+    # Logged in, but not through the subscription (api_key, api_key_helper, oauth_token,
+    # third_party, or an unknown/missing value): never accepted, since it may bill an API account.
+    if isinstance(method, str) and method:
+        details["auth_method"] = method
+    return "unsupported_auth_method", details
 
 _SHIM_SUFFIXES = (".cmd", ".bat", ".ps1")
 
@@ -78,12 +119,26 @@ def find_claude_executable(
     return _prefer_real_binary(shutil.which("claude"), _newest_valid_file(candidates))
 
 
-def discover(provider: str, local_tools: Path | None = None) -> dict:
-    if provider not in {"codex", "antigravity"}:
+def _claude_status_env(profile_dir: Path) -> dict[str, str]:
+    """Environment for a host-side, read-only `claude auth status` against the ISOLATED profile only."""
+    from .isolation import build_worker_env
+
+    env = build_worker_env(dict(os.environ), allow_paid_api_env=False)
+    env["CLAUDE_CONFIG_DIR"] = str(profile_dir)
+    return env
+
+
+def discover(provider: str, local_tools: Path | None = None, *, profile_root: Path | None = None) -> dict:
+    if provider not in SUPPORTED_PROVIDERS:
         raise ValueError("unknown provider")
+    env: dict[str, str] | None = None
     if provider == "codex":
         executable = find_codex_executable()
         auth_args = ["login", "status"]
+    elif provider == "claude":
+        executable = find_claude_executable()
+        auth_args = ["auth", "status"]
+        env = _claude_status_env((profile_root or default_profile_root()) / "claude")
     else:
         candidate = (local_tools / "agy.exe") if local_tools is not None else None
         executable = str(candidate) if candidate is not None and candidate.is_file() else shutil.which("agy")
@@ -94,20 +149,22 @@ def discover(provider: str, local_tools: Path | None = None) -> dict:
         return result
     try:
         version = subprocess.run([executable, "--version"], capture_output=True, text=True,
-                                 timeout=10, stdin=subprocess.DEVNULL, check=False)
+                                 timeout=10, stdin=subprocess.DEVNULL, check=False, env=env)
         if version.returncode == 0:
             # Limit output: never surface arbitrary provider CLI output as a version.
-            import re
             match = re.search(r"\b\d+\.\d+\.\d+(?:[-.][A-Za-z0-9.]+)?\b", version.stdout)
             if match:
                 result["version"] = match.group(0)
         auth = subprocess.run([executable, *auth_args], capture_output=True, text=True,
-                              timeout=10, stdin=subprocess.DEVNULL, check=False)
-        output = (auth.stdout + "\n" + auth.stderr).casefold()
-        if "not logged in" in output or "not signed in" in output:
-            result["authentication"] = "signed_out"
-        elif auth.returncode == 0 and ("logged in" in output or "signed in" in output):
-            result["authentication"] = "signed_in"
+                              timeout=10, stdin=subprocess.DEVNULL, check=False, env=env)
+        if provider == "claude":
+            result["authentication"], _ = classify_claude_auth(auth.returncode, auth.stdout)
+        else:
+            output = (auth.stdout + "\n" + auth.stderr).casefold()
+            if "not logged in" in output or "not signed in" in output:
+                result["authentication"] = "signed_out"
+            elif auth.returncode == 0 and ("logged in" in output or "signed in" in output):
+                result["authentication"] = "signed_in"
     except (OSError, subprocess.TimeoutExpired):
         pass
     return result
