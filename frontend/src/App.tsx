@@ -32,6 +32,7 @@ import {
   sendThreadPrompt,
 } from './v2Api';
 import type { ComposerConfig, FileDiffCard, ModelOption, ProviderExecutionMode, ProviderSelection, ThreadMessage, ThreadRecord, TopicCheckResult } from './v2Types';
+import { safeLocalPath } from './safeUrl';
 
 const MAX_EVENTS = 500;
 const PROVIDER_ENABLED_KEY = 'nexus.v2.provider_enabled.v1';
@@ -314,7 +315,7 @@ export function App() {
       .then((res) => {
         if (cancelled) return;
         if (res?.available) {
-          const raw = typeof res.url === 'string' && res.url.startsWith('/') ? res.url : '/exams/';
+          const raw = safeLocalPath(res.url, '/exams/');
           setGateExamUrl(`${API_BASE}${raw}`);
         } else {
           setGateExamUrl(null);
