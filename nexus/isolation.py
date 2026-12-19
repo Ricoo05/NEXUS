@@ -986,6 +986,20 @@ def _start_named_pipe(
         kernel32.CloseHandle(handle)
 
 
+def _probe_env(worker_home: Path) -> dict[str, str]:
+    """Sanitized probe environment that still lets Windows PowerShell 5.1 load its built-in modules.
+
+    `build_worker_env(worker_home=...)` keeps only a few system variables, so PSModulePath is dropped. Inside the
+    AppContainer, PowerShell then cannot auto-load Microsoft.PowerShell.Utility/Management, and cmdlets such as
+    ConvertTo-Json, New-Object and New-Item fail (seen on GitHub's Windows runners). Point it at the system module
+    folder only; that folder is part of Windows, holds no user data, and is readable by every AppContainer.
+    """
+    env = build_worker_env(worker_home=worker_home)
+    system_root = env.get("SYSTEMROOT") or os.environ.get("SystemRoot") or r"C:\Windows"
+    env["PSMODULEPATH"] = str(Path(system_root) / "System32" / "WindowsPowerShell" / "v1.0" / "Modules")
+    return env
+
+
 def verify_appcontainer_boundary(*, check_outbound: bool = False, provider: str | None = None) -> dict:
     """Run a self-contained, non-admin AppContainer isolation verification."""
     _require_windows()
@@ -998,7 +1012,7 @@ def verify_appcontainer_boundary(*, check_outbound: bool = False, provider: str 
             raise ValueError("unknown provider")
         profile = persistent_appcontainer_profile(f"nexus.auth.{provider}") if provider else appcontainer_profile("nexus.verify")
         with profile as (profile_name, ac_sid, sid_str):
-            probe_env = build_worker_env(worker_home=tmp / "home")
+            probe_env = _probe_env(tmp / "home")
             ws = tmp / "ws"
             ws.mkdir()
             outside = tmp / "outside.txt"
