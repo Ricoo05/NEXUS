@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ExternalLink, PanelLeftOpen, PanelRightOpen, Search, X } from 'lucide-react';
 import { API_BASE, api } from './api';
+import { authFetch, fetchAuthStatus, logoutSession, subscribeAuthRequired } from './auth';
+import { AuthDialog } from './components/AuthDialog';
 import { CommandPalette } from './components/CommandPalette';
 import { Composer } from './components/Composer';
 import { RightDrawer, type DrawerTab } from './components/RightDrawer';
@@ -119,12 +121,38 @@ export function App() {
   const [probing, setProbing] = useState(false);
   const [events, setEvents] = useState<NexusEvent[]>([]);
   const [toast, setToast] = useState<{ kind: 'info' | 'error'; text: string } | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [authRequired, setAuthRequired] = useState(false);
+  const [authenticated, setAuthenticated] = useState(true);
+  const [authEpoch, setAuthEpoch] = useState(0);
+
+  const isUnlocked = authReady && (!authRequired || authenticated);
+  const authDialogOpen = authReady && authRequired && !authenticated;
 
   const notify = useCallback((kind: 'info' | 'error', text: string) => {
     setToast({ kind, text });
   }, []);
 
-  const streamMode = useEventStream(setEvents, MAX_EVENTS);
+  const streamMode = useEventStream(setEvents, MAX_EVENTS, isUnlocked, authEpoch);
+
+  useEffect(() => {
+    let cancelled = false;
+    void fetchAuthStatus().then((st) => {
+      if (cancelled) return;
+      setAuthRequired(st.auth_required);
+      setAuthenticated(st.authenticated);
+      setAuthReady(true);
+    });
+    const unsubscribe = subscribeAuthRequired(() => {
+      setAuthRequired(true);
+      setAuthenticated(false);
+      setAuthReady(true);
+    });
+    return () => {
+      cancelled = true;
+      unsubscribe();
+    };
+  }, []);
 
   const refreshCore = useCallback(async () => {
     const [st, fo, sg, ev, ar, pi] = await Promise.allSettled([
@@ -162,6 +190,7 @@ export function App() {
   }, []);
 
   useEffect(() => {
+    if (!isUnlocked) return;
     void refreshCore();
     void fetchModelCatalog().then((res) => {
       setCatalog(res.models);
@@ -189,10 +218,11 @@ export function App() {
         }
       }
     });
-  }, [refreshCore]);
+  }, [refreshCore, isUnlocked, authEpoch]);
 
   // Poll cheap /health until background AppContainer startup completes, then refresh status & catalog once.
   useEffect(() => {
+    if (!isUnlocked) return;
     let cancelled = false;
     let attempts = 0;
     let timer: number | undefined;
@@ -228,16 +258,17 @@ export function App() {
       cancelled = true;
       if (timer !== undefined) window.clearTimeout(timer);
     };
-  }, [refreshCore]);
+  }, [refreshCore, isUnlocked, authEpoch]);
 
   // Native single-window lifecycle: heartbeat while open, send closing beacon on pagehide/beforeunload.
   useEffect(() => {
+    if (!isUnlocked) return;
     const clientId =
       typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
         ? crypto.randomUUID()
         : `tab-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
     const beat = () => {
-      void fetch(`${API_BASE}/api/lifecycle/heartbeat`, {
+      void authFetch('/api/lifecycle/heartbeat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ client_id: clientId }),
@@ -254,11 +285,12 @@ export function App() {
       } catch {
         // fallback below
       }
-      void fetch(`${API_BASE}/api/lifecycle/closing`, {
+      void authFetch('/api/lifecycle/closing', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: payload,
         keepalive: true,
+        skipAuthNotify: true,
       }).catch(() => {});
     };
     beat();
@@ -270,7 +302,7 @@ export function App() {
       window.removeEventListener('pagehide', closing);
       window.removeEventListener('beforeunload', closing);
     };
-  }, []);
+  }, [isUnlocked, authEpoch]);
 
   useEffect(() => {
     if (drawerOpen && drawerTab === 'diffs') void refreshGit(activeProjectId);
@@ -303,6 +335,10 @@ export function App() {
   }, [activeThreadId]);
 
   useEffect(() => {
+    if (!isUnlocked) {
+      setGateExamUrl(null);
+      return;
+    }
     let cancelled = false;
     const targetProject =
       activeProjectId !== ALL_PROJECTS
@@ -327,7 +363,7 @@ export function App() {
     return () => {
       cancelled = true;
     };
-  }, [activeProjectId, activeThread?.projectId]);
+  }, [activeProjectId, activeThread?.projectId, isUnlocked, authEpoch]);
 
   useEffect(() => {
     const trimmed = composerText.trim();
@@ -802,6 +838,14 @@ export function App() {
         streamMode={streamMode}
         onGlobalControl={handleGlobalControl}
         onNotify={notify}
+        authRequired={authRequired}
+        onSignOut={async () => {
+          await logoutSession();
+          setDrawerOpen(false);
+          setAuthRequired(true);
+          setAuthenticated(false);
+          notify('info', 'Signed out of NEXUS session.');
+        }}
       />
 
       {/* Lightweight Ctrl+K Palette */}
@@ -830,6 +874,18 @@ export function App() {
           if (target) setSyncTarget(target);
           else notify('info', 'Select a project first to sync AGENTS.md.');
         }}
+        onSignOut={
+          authRequired
+            ? () => {
+                void logoutSession().then(() => {
+                  setDrawerOpen(false);
+                  setAuthRequired(true);
+                  setAuthenticated(false);
+                  notify('info', 'Signed out of NEXUS session.');
+                });
+              }
+            : undefined
+        }
       />
 
       {/* Opt-in Sync AGENTS.md Modal */}
@@ -837,6 +893,15 @@ export function App() {
         project={syncTarget}
         onClose={() => setSyncTarget(null)}
         onSync={(id, dryRun) => api.syncProjectContext(id, dryRun)}
+      />
+
+      <AuthDialog
+        open={authDialogOpen}
+        onAuthenticated={() => {
+          setAuthenticated(true);
+          setAuthEpoch((n) => n + 1);
+          notify('info', 'Signed in to local NEXUS API.');
+        }}
       />
     </div>
   );

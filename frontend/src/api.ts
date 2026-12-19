@@ -22,12 +22,11 @@ import type {
   WorkspaceRoot,
 } from './types';
 
-/** Same-origin in the browser and Edge App Mode; the Tauri webview has its own origin so it talks to loopback. */
-export const API_BASE: string =
-  typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window ? 'http://127.0.0.1:8765' : '';
+import { API_BASE, authFetch, getAuthHeaders, setAuthHeadersProvider } from './auth';
+export { API_BASE, getAuthHeaders, setAuthHeadersProvider };
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`${API_BASE}${path}`, {
+  const res = await authFetch(path, {
     ...init,
     headers: {
       ...(init?.body ? { 'Content-Type': 'application/json' } : {}),
