@@ -29,3 +29,22 @@ class Store:
                 "SELECT id, provider, objective, status, dependencies FROM tasks ORDER BY id"
             ).fetchall()
         return [{**dict(row), "dependencies": json.loads(row["dependencies"])} for row in rows]
+
+    def add_task(self, task_id: str, provider: str, objective: str, dependencies: list[str]):
+        """Persist a plan atomically; does not lease or run provider work."""
+        if not task_id or not objective or provider not in {"codex", "antigravity"}:
+            raise ValueError("invalid task")
+        if len(set(dependencies)) != len(dependencies) or task_id in dependencies:
+            raise ValueError("invalid dependencies")
+        with closing(self.connect()) as db:
+            try:
+                db.execute("BEGIN IMMEDIATE")
+                for dependency in dependencies:
+                    if db.execute("SELECT 1 FROM tasks WHERE id = ?", (dependency,)).fetchone() is None:
+                        raise ValueError("unknown dependency")
+                db.execute("INSERT INTO tasks VALUES (?, ?, ?, ?, ?)",
+                           (task_id, provider, objective, "planned", json.dumps(dependencies)))
+                db.commit()
+            except BaseException:
+                db.rollback()
+                raise

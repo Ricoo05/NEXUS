@@ -8,6 +8,7 @@ import tempfile
 import time
 import unittest
 from contextlib import closing
+from concurrent.futures import ThreadPoolExecutor
 from urllib.error import HTTPError
 from urllib.request import urlopen
 
@@ -56,6 +57,20 @@ class BackendTests(unittest.TestCase):
             finally:
                 process.terminate()
                 process.wait(timeout=5)
+
+    def test_concurrent_task_inserts_are_durable_and_dependencies_checked(self):
+        with tempfile.TemporaryDirectory() as d:
+            store = Store(Path(d) / "state.sqlite")
+            with self.assertRaises(ValueError):
+                store.add_task("orphan", "codex", "missing dependency", ["missing"])
+            store.add_task("base", "codex", "base", [])
+            def insert(i):
+                store.add_task(f"task-{i:02}", "antigravity", "work", ["base"])
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                list(pool.map(insert, range(24)))
+            rows = store.list_tasks()
+            self.assertEqual(len(rows), 25)
+            self.assertTrue(all(row["status"] == "planned" for row in rows))
 
 
 if __name__ == "__main__":
