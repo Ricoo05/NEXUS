@@ -1,52 +1,245 @@
 """Official interactive auth helper for isolated AppContainer profiles.
 
 NEVER extracts, copies, or inspects OAuth tokens or credential files.
-Prints exact commands or launches the provider's official interactive login flow
-(`codex login --device-auth` or `agy.exe login --no-browser`) only when explicitly invoked.
+Prints exact commands, checks isolated login status, or launches the provider's
+official interactive login flow (`codex login --device-auth` or
+`agy.exe login --no-browser`) directly inside a dedicated persistent Windows
+AppContainer profile with sanitized environment variables (no paid API keys).
 """
 from __future__ import annotations
 
 import argparse
+import json
+import os
 from pathlib import Path
 import shutil
 import sys
+import tempfile
+from typing import Any
+
+from .isolation import (
+    build_worker_env,
+    find_foreign_appcontainer_aces,
+    grant_acl,
+    harden_directory_acl,
+    persistent_appcontainer_profile,
+    run_in_appcontainer,
+)
 
 
-def get_official_auth_instructions(provider: str, local_tools: Path | None = None) -> dict[str, object]:
+def default_profile_root() -> Path:
+    base = Path(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir())
+    return base / "NEXUS" / "auth-profiles"
+
+
+def _resolve_executable(
+    provider: str,
+    *,
+    local_tools: Path | None = None,
+    executable: str | None = None,
+) -> str:
+    if executable:
+        return executable
     if provider == "codex":
-        exe = shutil.which("codex") or "codex"
+        return shutil.which("codex") or "codex"
+    if provider == "antigravity":
+        candidate = (local_tools / "agy.exe") if local_tools is not None else None
+        return str(candidate) if candidate is not None and candidate.is_file() else (shutil.which("agy") or "agy.exe")
+    raise ValueError(f"unknown provider: {provider}")
+
+
+def get_official_auth_instructions(
+    provider: str,
+    local_tools: Path | None = None,
+    executable: str | None = None,
+) -> dict[str, Any]:
+    exe = _resolve_executable(provider, local_tools=local_tools, executable=executable)
+    if provider == "codex":
         return {
             "provider": "codex",
             "command": [exe, "login", "--device-auth"],
             "flow": "device_auth",
+            "profile_name": "nexus.auth.codex",
             "note": (
-                "Run this inside the isolated worker profile with CODEX_HOME pointed at the worker's "
-                "dedicated directory. Never copy host ~/.codex credentials."
+                "Run with --launch to authenticate inside a persistent Windows AppContainer "
+                "with CODEX_HOME pointed at the worker's dedicated directory. "
+                "Never copy host ~/.codex credentials."
             ),
         }
-    if provider == "antigravity":
-        candidate = (local_tools / "agy.exe") if local_tools is not None else None
-        exe = str(candidate) if candidate is not None and candidate.is_file() else (shutil.which("agy") or "agy.exe")
+    return {
+        "provider": "antigravity",
+        "command": [exe, "login", "--no-browser"],
+        "flow": "no_browser_code_paste",
+        "profile_name": "nexus.auth.antigravity",
+        "note": (
+            "Run with --launch to authenticate inside a persistent Windows AppContainer "
+            "with HOME/USERPROFILE/APPDATA/LOCALAPPDATA pointed at the worker's dedicated "
+            "directory. Paste the authorization code from your browser. "
+            "Never copy host ~/.gemini credentials."
+        ),
+    }
+
+
+def _classify_auth_result(exit_code: int, stdout: str, stderr: str) -> str:
+    output = (stdout + "\n" + stderr).casefold()
+    if "not logged in" in output or "not signed in" in output:
+        return "signed_out"
+    if exit_code == 0 and ("logged in" in output or "signed in" in output):
+        return "signed_in"
+    return "unknown"
+
+
+def _prepare_profile_dir(provider: str, profile_root: Path, sid_str: str) -> tuple[Path, list[str]]:
+    profile_dir = (profile_root / provider).resolve()
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    harden_directory_acl(profile_dir, sid_str, grant="(OI)(CI)(M)")
+    # Create isolated subdirs so build_worker_env points APPDATA/LOCALAPPDATA/TEMP inside profile_dir.
+    build_worker_env({}, worker_home=profile_dir)
+    foreign = find_foreign_appcontainer_aces(profile_dir, allowed_sids=[sid_str])
+    return profile_dir, foreign
+
+
+def probe_isolated_auth(
+    provider: str,
+    *,
+    profile_root: Path | None = None,
+    local_tools: Path | None = None,
+    executable: str | None = None,
+    grant_local_exe_rx: bool = False,
+) -> dict[str, Any]:
+    """Check login status inside a persistent hardened AppContainer without copying host creds."""
+    exe = _resolve_executable(provider, local_tools=local_tools, executable=executable)
+    exe_path = Path(exe)
+    if not exe_path.is_file():
         return {
-            "provider": "antigravity",
-            "command": [exe, "login", "--no-browser"],
-            "flow": "no_browser_code_paste",
-            "note": (
-                "Run this inside the isolated worker profile with HOME/USERPROFILE (or acp --app-data-dir) "
-                "pointed at the worker's dedicated directory. Paste the authorization code from your browser. "
-                "Never copy host ~/.gemini credentials."
-            ),
+            "provider": provider,
+            "authentication": "unknown",
+            "installed": False,
+            "error": f"Executable not found: {exe}",
+            "credentials_copied": False,
         }
-    raise ValueError(f"unknown provider: {provider}")
+
+    status_args = ["login", "status"] if provider == "codex" else ["login", "--status"]
+    root = profile_root or default_profile_root()
+    with persistent_appcontainer_profile(f"nexus.auth.{provider}") as (profile_name, ac_sid, sid_str):
+        profile_dir, foreign = _prepare_profile_dir(provider, root, sid_str)
+        if foreign:
+            return {
+                "provider": provider,
+                "profile_name": profile_name,
+                "appcontainer_sid": sid_str,
+                "authentication": "unknown",
+                "error": f"Foreign AppContainer ACEs detected on profile dir: {foreign}",
+                "credentials_copied": False,
+            }
+        if grant_local_exe_rx and local_tools is not None and exe_path.resolve().is_relative_to(local_tools.resolve()):
+            grant_acl(exe_path, sid_str, "(RX)")
+        env = build_worker_env(worker_home=profile_dir, allow_paid_api_env=False)
+        try:
+            res = run_in_appcontainer(
+                [str(exe_path), *status_args],
+                profile_dir,
+                profile_name=profile_name,
+                ac_sid=ac_sid,
+                sid_str=sid_str,
+                env=env,
+                allow_internet=True,
+                timeout_seconds=15,
+            )
+        except PermissionError as exc:
+            return {
+                "provider": provider,
+                "profile_name": profile_name,
+                "appcontainer_sid": sid_str,
+                "profile_dir": str(profile_dir),
+                "authentication": "unknown",
+                "launch_error": str(exc),
+                "credentials_copied": False,
+            }
+        auth = _classify_auth_result(res.exit_code, res.stdout, res.stderr)
+        return {
+            "provider": provider,
+            "profile_name": profile_name,
+            "appcontainer_sid": sid_str,
+            "profile_dir": str(profile_dir),
+            "exit_code": res.exit_code,
+            "timed_out": res.timed_out,
+            "authentication": auth,
+            "credentials_copied": False,
+            "paid_api_env_stripped": True,
+        }
+
+
+def launch_isolated_login(
+    provider: str,
+    *,
+    profile_root: Path | None = None,
+    local_tools: Path | None = None,
+    executable: str | None = None,
+    grant_local_exe_rx: bool = False,
+) -> int:
+    """Launch official interactive provider sign-in directly inside the hardened AppContainer."""
+    exe = _resolve_executable(provider, local_tools=local_tools, executable=executable)
+    exe_path = Path(exe)
+    if not exe_path.is_file():
+        print(f"Executable not found: {exe}", file=sys.stderr)
+        return 2
+    login_args = ["login", "--device-auth"] if provider == "codex" else ["login", "--no-browser"]
+    root = profile_root or default_profile_root()
+    with persistent_appcontainer_profile(f"nexus.auth.{provider}") as (profile_name, ac_sid, sid_str):
+        profile_dir, foreign = _prepare_profile_dir(provider, root, sid_str)
+        if foreign:
+            print(f"Refusing launch: foreign AppContainer ACEs on {profile_dir}: {foreign}", file=sys.stderr)
+            return 3
+        if grant_local_exe_rx and local_tools is not None and exe_path.resolve().is_relative_to(local_tools.resolve()):
+            grant_acl(exe_path, sid_str, "(RX)")
+        env = build_worker_env(worker_home=profile_dir, allow_paid_api_env=False)
+        print(f"[NEXUS] Launching official {provider} sign-in inside AppContainer {profile_name} ({sid_str})")
+        print(f"[NEXUS] Isolated profile dir: {profile_dir}")
+        res = run_in_appcontainer(
+            [str(exe_path), *login_args],
+            profile_dir,
+            profile_name=profile_name,
+            ac_sid=ac_sid,
+            sid_str=sid_str,
+            env=env,
+            allow_internet=True,
+            interactive=True,
+        )
+        return res.exit_code
 
 
 def main(argv: list[str] | None = None) -> int:
-    import json
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("provider", choices=["codex", "antigravity"])
     parser.add_argument("--local-tools", type=Path, default=None)
+    parser.add_argument("--executable", type=str, default=None)
+    parser.add_argument("--profile-root", type=Path, default=None)
+    parser.add_argument("--grant-local-exe-rx", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true", help="Check isolated login status inside AppContainer")
+    mode.add_argument("--launch", action="store_true", help="Run official interactive login inside AppContainer")
     args = parser.parse_args(argv)
-    print(json.dumps(get_official_auth_instructions(args.provider, args.local_tools), indent=2))
+
+    if args.check:
+        report = probe_isolated_auth(
+            args.provider,
+            profile_root=args.profile_root,
+            local_tools=args.local_tools,
+            executable=args.executable,
+            grant_local_exe_rx=args.grant_local_exe_rx,
+        )
+        print(json.dumps(report, indent=2))
+        return 0 if report.get("authentication") == "signed_in" else 1
+    if args.launch:
+        return launch_isolated_login(
+            args.provider,
+            profile_root=args.profile_root,
+            local_tools=args.local_tools,
+            executable=args.executable,
+            grant_local_exe_rx=args.grant_local_exe_rx,
+        )
+    print(json.dumps(get_official_auth_instructions(args.provider, args.local_tools, args.executable), indent=2))
     return 0
 
 

@@ -54,11 +54,36 @@ def build_worker_env(
             if key.upper() in _PAID_API_ENV_VARS:
                 src.pop(key, None)
     if worker_home is not None:
-        home_str = str(worker_home.resolve())
+        resolved = worker_home.resolve()
+        roaming = resolved / "AppData" / "Roaming"
+        local = resolved / "AppData" / "Local"
+        temp = resolved / "Temp"
+        for sub in (resolved, roaming, local, temp):
+            sub.mkdir(parents=True, exist_ok=True)
+        home_str = str(resolved)
         src["CODEX_HOME"] = home_str
         src["HOME"] = home_str
         src["USERPROFILE"] = home_str
+        src["APPDATA"] = str(roaming)
+        src["LOCALAPPDATA"] = str(local)
+        src["TEMP"] = str(temp)
+        src["TMP"] = str(temp)
     return src
+
+
+def _encode_win_env(env: dict[str, str]) -> ctypes.Array:
+    """Encode an environment dict as a sorted Windows UTF-16LE double-NUL block."""
+    items = [
+        f"{k}={v}"
+        for k, v in sorted(env.items(), key=lambda kv: kv[0].upper())
+        if k and "=" not in k and "\x00" not in k and "\x00" not in v
+    ]
+    block = ("\x00".join(items) + "\x00\x00") if items else "\x00\x00"
+    return ctypes.create_unicode_buffer(block, len(block))
+
+
+_CREATE_UNICODE_ENVIRONMENT = 0x00000400
+_HRESULT_ERROR_ALREADY_EXISTS = -2147024713  # 0x800700B7
 _EXTENDED_STARTUPINFO_PRESENT = 0x00080000
 _PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES = 0x00020009
 _STARTF_USESTDHANDLES = 0x00000100
@@ -278,6 +303,55 @@ def appcontainer_profile(prefix: str = "nexus.worker") -> Iterator[tuple[str, ct
         userenv.DeleteAppContainerProfile(profile_name)
 
 
+@contextmanager
+def persistent_appcontainer_profile(profile_name: str) -> Iterator[tuple[str, ctypes.c_void_p, str]]:
+    """Create or open a persistent named AppContainer profile (never deleted on exit)."""
+    _require_windows()
+    if not re.fullmatch(r"[A-Za-z0-9._-]{3,64}", profile_name):
+        raise ValueError(f"Invalid AppContainer profile name: {profile_name!r}")
+    userenv = ctypes.WinDLL("userenv", use_last_error=True)
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    ac_sid = ctypes.c_void_p()
+    userenv.CreateAppContainerProfile.argtypes = [
+        wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.LPCWSTR,
+        ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p),
+    ]
+    userenv.CreateAppContainerProfile.restype = ctypes.c_long
+    hr = userenv.CreateAppContainerProfile(
+        profile_name,
+        "NEXUS Persistent Auth Profile",
+        "Dedicated isolated provider sign-in profile",
+        None,
+        0,
+        ctypes.byref(ac_sid),
+    )
+    if hr == _HRESULT_ERROR_ALREADY_EXISTS:
+        userenv.DeriveAppContainerSidFromAppContainerName.argtypes = [
+            wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_void_p)
+        ]
+        userenv.DeriveAppContainerSidFromAppContainerName.restype = ctypes.c_long
+        hr = userenv.DeriveAppContainerSidFromAppContainerName(profile_name, ctypes.byref(ac_sid))
+    if hr != 0:
+        raise RuntimeError(f"persistent_appcontainer_profile failed: HRESULT=0x{hr & 0xFFFFFFFF:08x}")
+
+    sid_ptr = wintypes.LPWSTR()
+    advapi32.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR)]
+    advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
+    if not advapi32.ConvertSidToStringSidW(ac_sid, ctypes.byref(sid_ptr)):
+        advapi32.FreeSid(ac_sid)
+        raise RuntimeError(f"ConvertSidToStringSidW failed: {ctypes.get_last_error()}")
+    sid_str = sid_ptr.value
+    kernel32.LocalFree(sid_ptr)
+
+    try:
+        yield profile_name, ac_sid, sid_str
+    finally:
+        advapi32.FreeSid.argtypes = [ctypes.c_void_p]
+        advapi32.FreeSid(ac_sid)
+
+
 def run_in_appcontainer(
     argv: list[str],
     cwd: Path,
@@ -285,10 +359,17 @@ def run_in_appcontainer(
     profile_name: str,
     ac_sid: ctypes.c_void_p,
     sid_str: str,
+    env: dict[str, str] | None = None,
+    allow_paid_api_env: bool = False,
     allow_internet: bool = True,
     timeout_seconds: float = 30.0,
+    interactive: bool = False,
 ) -> IsolationResult:
-    """Launch argv directly inside the specified AppContainer (no LoopbackExempt, no privateNetwork)."""
+    """Launch argv directly inside the specified AppContainer (no LoopbackExempt, no privateNetwork).
+
+    Always sanitizes the child environment via `build_worker_env` (stripping paid API keys by default)
+    and passes a UTF-16LE environment block so parent env vars never leak unintentionally.
+    """
     _require_windows()
     if not argv:
         raise ValueError("argv must not be empty")
@@ -315,15 +396,23 @@ def run_in_appcontainer(
         0,
     )
 
-    io_dir = Path(tempfile.mkdtemp(prefix="nexus-ac-io-"))
-    harden_directory_acl(io_dir, sid_str, grant="(OI)(CI)(M)")
-    out_file = io_dir / "stdout.log"
-    err_file = io_dir / "stderr.log"
+    worker_env = build_worker_env(env, allow_paid_api_env=allow_paid_api_env)
+    env_buf = _encode_win_env(worker_env)
 
-    sa = _SECURITY_ATTRIBUTES(ctypes.sizeof(_SECURITY_ATTRIBUTES), None, True)
-    kernel32.CreateFileW.restype = wintypes.HANDLE
-    h_out = kernel32.CreateFileW(str(out_file), _GENERIC_WRITE, 1, ctypes.byref(sa), _CREATE_ALWAYS, _FILE_ATTRIBUTE_NORMAL, None)
-    h_err = kernel32.CreateFileW(str(err_file), _GENERIC_WRITE, 1, ctypes.byref(sa), _CREATE_ALWAYS, _FILE_ATTRIBUTE_NORMAL, None)
+    io_dir: Path | None = None
+    out_file: Path | None = None
+    err_file: Path | None = None
+    h_out = None
+    h_err = None
+    if not interactive:
+        io_dir = Path(tempfile.mkdtemp(prefix="nexus-ac-io-"))
+        harden_directory_acl(io_dir, sid_str, grant="(OI)(CI)(M)")
+        out_file = io_dir / "stdout.log"
+        err_file = io_dir / "stderr.log"
+        sa = _SECURITY_ATTRIBUTES(ctypes.sizeof(_SECURITY_ATTRIBUTES), None, True)
+        kernel32.CreateFileW.restype = wintypes.HANDLE
+        h_out = kernel32.CreateFileW(str(out_file), _GENERIC_WRITE, 1, ctypes.byref(sa), _CREATE_ALWAYS, _FILE_ATTRIBUTE_NORMAL, None)
+        h_err = kernel32.CreateFileW(str(err_file), _GENERIC_WRITE, 1, ctypes.byref(sa), _CREATE_ALWAYS, _FILE_ATTRIBUTE_NORMAL, None)
 
     attr_size = ctypes.c_size_t(0)
     kernel32.InitializeProcThreadAttributeList.argtypes = [
@@ -357,12 +446,17 @@ def run_in_appcontainer(
 
         si = _STARTUPINFOEXW()
         si.StartupInfo.cb = ctypes.sizeof(_STARTUPINFOEXW)
-        si.StartupInfo.dwFlags = _STARTF_USESTDHANDLES
-        si.StartupInfo.hStdOutput = h_out
-        si.StartupInfo.hStdError = h_err
-        si.StartupInfo.hStdInput = None
+        if not interactive:
+            si.StartupInfo.dwFlags = _STARTF_USESTDHANDLES
+            si.StartupInfo.hStdOutput = h_out
+            si.StartupInfo.hStdError = h_err
+            si.StartupInfo.hStdInput = None
         si.lpAttributeList = ctypes.cast(attr_buf, ctypes.c_void_p)
         pi = _PROCESS_INFORMATION()
+
+        creation_flags = _EXTENDED_STARTUPINFO_PRESENT | _CREATE_UNICODE_ENVIRONMENT
+        if not interactive:
+            creation_flags |= _CREATE_NO_WINDOW
 
         kernel32.CreateProcessW.argtypes = [
             wintypes.LPCWSTR, wintypes.LPWSTR, ctypes.c_void_p, ctypes.c_void_p,
@@ -375,9 +469,9 @@ def run_in_appcontainer(
             cmdline_buf,
             None,
             None,
-            True,
-            _EXTENDED_STARTUPINFO_PRESENT | _CREATE_NO_WINDOW,
-            None,
+            not interactive,
+            creation_flags,
+            ctypes.cast(env_buf, ctypes.c_void_p),
             str(cwd.resolve(strict=True)),
             ctypes.byref(si),
             ctypes.byref(pi),
@@ -386,8 +480,9 @@ def run_in_appcontainer(
             raise PermissionError(f"CreateProcessW in AppContainer failed: WinError {ctypes.get_last_error()}")
 
         try:
-            wait_res = kernel32.WaitForSingleObject(pi.hProcess, int(max(timeout_seconds, 1.0) * 1000))
-            if wait_res == _WAIT_TIMEOUT:
+            wait_ms = 0xFFFFFFFF if interactive else int(max(timeout_seconds, 1.0) * 1000)
+            wait_res = kernel32.WaitForSingleObject(pi.hProcess, wait_ms)
+            if not interactive and wait_res == _WAIT_TIMEOUT:
                 timed_out = True
                 kernel32.TerminateProcess(pi.hProcess, 124)
                 kernel32.WaitForSingleObject(pi.hProcess, 5000)
@@ -400,16 +495,29 @@ def run_in_appcontainer(
     finally:
         kernel32.DeleteProcThreadAttributeList.argtypes = [ctypes.c_void_p]
         kernel32.DeleteProcThreadAttributeList(attr_buf)
-        kernel32.CloseHandle(h_out)
-        kernel32.CloseHandle(h_err)
+        if h_out is not None:
+            kernel32.CloseHandle(h_out)
+        if h_err is not None:
+            kernel32.CloseHandle(h_err)
         if cap_sid.value:
             kernel32.LocalFree(cap_sid)
 
+    if interactive:
+        return IsolationResult(
+            exit_code=exit_code,
+            stdout="",
+            stderr="",
+            timed_out=False,
+            profile_name=profile_name,
+            appcontainer_sid=sid_str,
+        )
+
     try:
-        stdout_text = out_file.read_text(encoding="utf-8", errors="replace") if out_file.exists() else ""
-        stderr_text = err_file.read_text(encoding="utf-8", errors="replace") if err_file.exists() else ""
+        stdout_text = out_file.read_text(encoding="utf-8", errors="replace") if out_file and out_file.exists() else ""
+        stderr_text = err_file.read_text(encoding="utf-8", errors="replace") if err_file and err_file.exists() else ""
     finally:
-        shutil.rmtree(io_dir, ignore_errors=True)
+        if io_dir is not None:
+            shutil.rmtree(io_dir, ignore_errors=True)
 
     return IsolationResult(
         exit_code=exit_code,
