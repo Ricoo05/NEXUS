@@ -18,6 +18,7 @@ param(
   [string]$Python = '',
   [int]$TimeoutSeconds = 45,
   [switch]$NoBrowser,
+  [switch]$NoAutoShutdown,
   [switch]$ForceBuild,
   [switch]$Silent
 )
@@ -113,9 +114,15 @@ try {
     }
   }
   $paidApiVars = @('ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'OPENAI_API_KEY', 'GEMINI_API_KEY', 'GOOGLE_API_KEY', 'AZURE_OPENAI_API_KEY')
+  $gitCmd = 'C:\Program Files\Git\cmd'
+  $childPath = $env:PATH
+  if ((Test-Path -LiteralPath $gitCmd) -and ($childPath -notmatch [Regex]::Escape($gitCmd))) {
+    $childPath = "$gitCmd;$childPath"
+  }
   $setVars = @{
     PYTHONPATH            = $(if ($env:PYTHONPATH) { "$RepoRoot;$($env:PYTHONPATH)" } else { $RepoRoot })
     NEXUS_WORKSPACE_ROOTS = $roots
+    PATH                  = $childPath
     PYTHONUTF8            = '1'
     PYTHONUNBUFFERED      = '1'
   }
@@ -133,6 +140,7 @@ try {
     foreach ($name in $setVars.Keys) { [Environment]::SetEnvironmentVariable($name, $setVars[$name], 'Process') }
     foreach ($name in $paidApiVars) { [Environment]::SetEnvironmentVariable($name, $null, 'Process') }
     $serverArgs = @('-m', 'nexus', '--frontend-dist', "`"$($P.Dist)`"", '--port', "$Port")
+    if ($NoAutoShutdown) { $serverArgs += '--no-auto-shutdown' }
     $proc = Start-Process -FilePath $py -ArgumentList $serverArgs -WorkingDirectory $RepoRoot -WindowStyle Hidden `
       -RedirectStandardOutput $P.OutLog -RedirectStandardError $P.ErrLog -PassThru
   } finally {
@@ -161,7 +169,16 @@ try {
 
   Write-NexusLog "NEXUS is up: $Url (PID $($proc.Id))" 'Green'
   if (-not $NoBrowser) {
-    [void](Open-NexusApp -Url $Url)
+    $appInfo = Open-NexusApp -Url $Url
+    # Single-window lifecycle: wait for the isolated NEXUS app window to close, then cleanly tear down the backend.
+    if ($appInfo -and $appInfo.ProfileDir -and -not $NoAutoShutdown) {
+      Wait-NexusAppWindow -AppInfo $appInfo
+      # Brief grace so a Ctrl+R reload or the backend's own closing-beacon watchdog can exit gracefully first.
+      $grace = (Get-Date).AddSeconds(2)
+      while ((Get-Date) -lt $grace -and -not $proc.HasExited) { Start-Sleep -Milliseconds 150 }
+      if (-not $proc.HasExited) { [void](Stop-NexusProcessTree -ProcessId $proc.Id) }
+      Remove-NexusPidFiles -Paths $P
+    }
   }
   exit 0
 } finally {

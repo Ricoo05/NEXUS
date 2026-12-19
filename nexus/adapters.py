@@ -53,6 +53,7 @@ class ProviderAdapter(Protocol):
         effort: str | None = None,
         flag_support: Mapping[str, bool] | None = None,
         stream_partial: bool = False,
+        access_mode: str = "read",
     ) -> list[str]: ...
     def collect_usage(self) -> UsageObservation: ...
     def classify_error(self, returncode: int, output: str) -> str: ...
@@ -105,13 +106,15 @@ class CodexAdapter:
         effort: str | None = None,
         flag_support: Mapping[str, bool] | None = None,
         stream_partial: bool = False,
+        access_mode: str = "read",
     ) -> list[str]:
         if not self.executable:
             raise FileNotFoundError("codex CLI not installed")
+        sandbox = "workspace-write" if access_mode == "write" else "read-only"
         base = [self.executable, "exec"]
         if session_id:
             base.extend(["resume", session_id])
-        base.extend(["-C", str(worktree), "--sandbox", "workspace-write", "--json"])
+        base.extend(["-C", str(worktree), "--sandbox", sandbox, "--skip-git-repo-check", "--json"])
         extra, self.last_flag_warnings = build_model_args("codex", model, effort, supported=flag_support)
         base.extend(extra)
         base.append(prompt)
@@ -169,18 +172,25 @@ class AntigravityAdapter:
         effort: str | None = None,
         flag_support: Mapping[str, bool] | None = None,
         stream_partial: bool = False,
+        access_mode: str = "read",
     ) -> list[str]:
         if not self.executable:
             raise FileNotFoundError("agy CLI not installed")
+        agy_mode = "accept-edits" if access_mode == "write" else "plan"
         cmd = [
             self.executable,
             "--no-server",
             "--sandbox",
+            "--mode",
+            agy_mode,
+            "--dangerously-skip-permissions",
             "--output-format",
             "stream-json",
             "--print-timeout",
             f"{int(max(timeout_seconds, 1))}s",
         ]
+        if str(worktree) not in {"", "."} and worktree.is_dir():
+            cmd.extend(["--add-dir", str(worktree)])
         if session_id:
             cmd.extend(["--conversation", session_id])
         extra, self.last_flag_warnings = build_model_args("antigravity", model, effort, supported=flag_support)
@@ -290,9 +300,18 @@ class ClaudeAdapter:
         effort: str | None = None,
         flag_support: Mapping[str, bool] | None = None,
         stream_partial: bool = False,
+        access_mode: str = "read",
     ) -> list[str]:
         if not self.executable:
             raise FileNotFoundError("claude CLI not installed")
+        if access_mode == "write":
+            perm_mode = "acceptEdits"
+            allowed_tools = ["Read", "Glob", "Grep", "Edit", "Write", "PowerShell"]
+        else:
+            perm_mode = "dontAsk"
+            allowed_tools = ["Read", "Glob", "Grep", "PowerShell"]
+        # MSYS2 bash.exe crashes inside Windows AppContainer (NtCreateDirectoryObject 0xC0000022);
+        # PowerShell works cleanly while the OS AppContainer ACL enforces read-only vs write scope.
         cmd = [
             self.executable,
             "-p",
@@ -300,12 +319,18 @@ class ClaudeAdapter:
             "stream-json",
             "--verbose",
             "--permission-mode",
-            "acceptEdits",
+            perm_mode,
             "--permission-prompts",
             "none",
+            "--disallowedTools",
+            "Bash",
+            "--allowedTools",
+            *allowed_tools,
             "--max-turns",
             "40",
         ]
+        if str(worktree) not in {"", "."} and worktree.is_dir():
+            cmd.extend(["--add-dir", str(worktree)])
         if session_id:
             cmd.extend(["--resume", session_id])
         extra, self.last_flag_warnings = build_model_args("claude", model, effort, supported=flag_support, stream_partial=stream_partial)

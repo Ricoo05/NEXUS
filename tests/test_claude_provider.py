@@ -70,7 +70,7 @@ class ClaudeEnvTests(unittest.TestCase):
                 if key not in {"PATH", "CLAUDE_CONFIG_DIR"}:
                     self.assertNotIn(key, env, key)
             self.assertEqual(env["CLAUDE_CONFIG_DIR"], str(Path(tmp).resolve()))
-            self.assertEqual(env["PATH"], "p")
+            self.assertTrue(env["PATH"] == "p" or env["PATH"].endswith(";p"), env["PATH"])
 
 
 class ClaudeAdapterTests(unittest.TestCase):

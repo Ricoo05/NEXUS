@@ -84,6 +84,46 @@ class UnifiedIntegrationTests(unittest.TestCase):
         self.assertEqual(Coordinator._effective_state({"state": "available", "paused": True, "cooldown_until": None}, "available", now), "available")
         self.assertEqual(Coordinator._effective_state({"state": "unknown", "paused": False, "cooldown_until": None}, "auth_required", now), "auth_required")
 
+    def test_universal_project_context_and_safe_dir_guards(self) -> None:
+        from nexus.isolation import is_safe_project_dir
+        from nexus.projects import build_context_packet, render_context_prompt, resolve_project_root
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "demo-repo"
+            root.mkdir()
+            (root / "README.md").write_text("# Demo\nSample universal repo.", encoding="utf-8")
+            (root / "TODO.md").write_text("- Finish polish pass", encoding="utf-8")
+            coord = Coordinator(Path(tmp) / "nexus.sqlite3")
+            coord.store.register_project("demo-repo", "Demo", str(root))
+            resolved = resolve_project_root(coord.store, "demo-repo")
+            self.assertEqual(resolved, root.resolve())
+            packet = build_context_packet(coord.store, "demo-repo")
+            # Registered project context renders repo root & bounded size (< 8 KB).
+            rendered = render_context_prompt(packet)
+            self.assertLess(len(rendered.encode("utf-8")), 8192)
+            # Unsafe directories rejected for scoped AppContainer ACL grants.
+            self.assertFalse(is_safe_project_dir(Path(root.anchor)))
+            self.assertFalse(is_safe_project_dir(Path.home()))
+            prof = Path(tmp) / "auth-profiles"
+            prof.mkdir()
+            self.assertFalse(is_safe_project_dir(prof, profile_root=prof))
+            self.assertFalse(is_safe_project_dir(root, profile_root=prof))  # inside %LOCALAPPDATA%\Temp
+            self.assertTrue(is_safe_project_dir(Path(__file__).resolve().parents[1], profile_root=prof))
+
+    def test_lifecycle_endpoints_accept_heartbeat_and_beacon(self) -> None:
+        from fastapi.testclient import TestClient
+        from nexus.api import create_app
+
+        with tempfile.TemporaryDirectory() as tmp:
+            app = create_app(Path(tmp) / "nexus.sqlite3", auto_unlock_live=False, auto_shutdown=False)
+            client = TestClient(app)
+            hb = client.post("/api/lifecycle/heartbeat", json={"client_id": "tab-1"})
+            self.assertEqual(hb.status_code, 200)
+            self.assertEqual(hb.json(), {"ok": True, "clients": 1})
+            cl = client.post("/api/lifecycle/closing", data='{"client_id":"tab-1"}', headers={"Content-Type": "text/plain"})
+            self.assertEqual(cl.status_code, 200)
+            self.assertEqual(cl.json(), {"ok": True, "remaining": 0})
+
 
 if __name__ == "__main__":
     unittest.main()

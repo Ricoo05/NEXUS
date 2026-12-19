@@ -211,16 +211,47 @@ function Find-NexusAppBrowser {
   return $null
 }
 
-# Open the UI as a chromeless app window (Edge App Mode), falling back to Chrome and then the default browser.
+# Open the UI as an isolated chromeless app window (Edge App Mode), returning @{ Kind; Path; Process; ProfileDir }.
+# Uses a dedicated --user-data-dir so closing NEXUS never touches personal browser tabs and we own the app process.
 function Open-NexusApp {
   param([Parameter(Mandatory = $true)][string]$Url)
   $browser = Find-NexusAppBrowser
+  $profileDir = Join-Path $env:LOCALAPPDATA 'NEXUS\edge-app-profile'
+  if (-not (Test-Path -LiteralPath $profileDir)) {
+    New-Item -ItemType Directory -Path $profileDir -Force | Out-Null
+  }
   if ($browser) {
-    Start-Process -FilePath $browser.Path -ArgumentList @("--app=$Url", '--window-size=1600,960') | Out-Null
-    return $browser.Kind
+    $args = @(
+      "--app=$Url",
+      "--user-data-dir=$profileDir",
+      '--no-first-run',
+      '--no-default-browser-check',
+      '--window-size=1600,960'
+    )
+    $proc = Start-Process -FilePath $browser.Path -ArgumentList $args -PassThru
+    return [pscustomobject]@{ Kind = $browser.Kind; Path = $browser.Path; Process = $proc; ProfileDir = $profileDir }
   }
   Start-Process $Url | Out-Null
-  return 'default-browser'
+  return [pscustomobject]@{ Kind = 'default-browser'; Path = ''; Process = $null; ProfileDir = '' }
+}
+
+# Wait until the isolated NEXUS app browser window closes (handles broker process handoff on Windows).
+function Wait-NexusAppWindow {
+  param([Parameter(Mandatory = $true)]$AppInfo)
+  if ($AppInfo.Process) {
+    try {
+      while (-not $AppInfo.Process.HasExited) { Start-Sleep -Milliseconds 350 }
+    } catch { }
+  }
+  if (-not $AppInfo.ProfileDir) { return }
+  $needle = [Regex]::Escape($AppInfo.ProfileDir)
+  $exeName = if ($AppInfo.Kind -eq 'chrome') { 'chrome.exe' } else { 'msedge.exe' }
+  while ($true) {
+    $alive = @(Get-CimInstance -ClassName Win32_Process -Filter "Name = '$exeName'" -ErrorAction SilentlyContinue |
+      Where-Object { $_.CommandLine -and ($_.CommandLine -match $needle) -and ($_.CommandLine -notmatch '--type=') })
+    if ($alive.Count -eq 0) { break }
+    Start-Sleep -Milliseconds 400
+  }
 }
 
 # ---- frontend package manager ------------------------------------------------------------------------------

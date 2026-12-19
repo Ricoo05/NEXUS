@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import time
@@ -255,13 +256,32 @@ def _list_worktrees(common_dir: Path, main_root: Path) -> list[dict[str, Any]]:
     return items
 
 
-def git_is_dirty(root: Path, timeout: float = 5.0) -> bool | None:
-    """True/False from ``git status --porcelain`` or None when git is unavailable, slow, or refuses the repo."""
+def _git_executable() -> str | None:
+    found = shutil.which("git")
+    if found:
+        return found
+    if os.name == "nt":
+        for candidate in (
+            r"C:\Program Files\Git\cmd\git.exe",
+            r"C:\Program Files (x86)\Git\cmd\git.exe",
+        ):
+            if os.path.isfile(candidate):
+                return candidate
+    return None
+
+
+def _run_git(root: Path, args: list[str], timeout: float = 3.5) -> str | None:
+    git_exe = _git_executable()
+    if not git_exe:
+        return None
     try:
         proc = subprocess.run(
-            ["git", "-C", str(root), "status", "--porcelain", "--untracked-files=normal"],
+            [git_exe, "-C", str(root), *args],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             env={**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"},
             check=False,
@@ -270,7 +290,82 @@ def git_is_dirty(root: Path, timeout: float = 5.0) -> bool | None:
         return None
     if proc.returncode != 0:
         return None
-    return bool(proc.stdout.strip())
+    return proc.stdout
+
+
+def git_is_dirty(root: Path, timeout: float = 5.0) -> bool | None:
+    """True/False from ``git status --porcelain`` or None when git is unavailable, slow, or refuses the repo."""
+    out = _run_git(root, ["status", "--porcelain", "--untracked-files=normal"], timeout=timeout)
+    if out is None:
+        return None
+    return bool(out.strip())
+
+
+def resolve_project_root(store: Store, project_id: str) -> Path | None:
+    """Return the verified absolute root directory for any indexed/registered project, else None."""
+    if not project_id or project_id in ALL_PROJECTS_IDS:
+        return None
+    manifest = store.get_project_manifest(project_id)
+    raw = manifest.get("root_path") if manifest else None
+    if not raw:
+        reg = store.get_project(project_id)
+        raw = reg.get("repo_path") if reg else None
+    if not raw:
+        return None
+    try:
+        resolved = Path(raw).resolve(strict=True)
+    except OSError:
+        return None
+    if not resolved.is_dir() or resolved == Path(resolved.anchor):
+        return None
+    return resolved
+
+
+def collect_repo_snapshot(root: Path, *, max_entries: int = 40, readme_chars: int = 900) -> dict[str, Any]:
+    """Read-only, secret-redacted repository snapshot for universal context packets."""
+    status_out = _run_git(root, ["status", "--short", "--untracked-files=normal"], timeout=3.0)
+    log_out = _run_git(root, ["log", "-n", "10", "--oneline"], timeout=3.0)
+    status_lines = [redact_text(ln)[:160] for ln in (status_out or "").splitlines()[:30]] if status_out is not None else []
+    log_lines = [redact_text(ln)[:160] for ln in (log_out or "").splitlines()[:10]] if log_out is not None else []
+    top_entries: list[str] = []
+    doc_files: list[str] = []
+    readme_excerpt = ""
+    todo_excerpt = ""
+    try:
+        entries = sorted(os.scandir(root), key=lambda e: (not e.is_dir(follow_symlinks=False), e.name.lower()))
+    except OSError:
+        entries = []
+    for entry in entries:
+        low = entry.name.lower()
+        if low in {".git", "node_modules", ".venv", "venv", "__pycache__", ".next", ".pytest_cache", "dist", "target"}:
+            continue
+        if low == ".env" or low.startswith(".env.") or low.endswith((".pem", ".key", ".pfx")):
+            continue
+        try:
+            is_dir = entry.is_dir(follow_symlinks=False)
+        except OSError:
+            is_dir = False
+        label = f"{entry.name}/" if is_dir else entry.name
+        if len(top_entries) < max_entries:
+            top_entries.append(label)
+        if not is_dir and (low in {"readme.md", "readme", "readme.rst", "readme.txt", "agents.md", "claude.md"} or low.startswith(("todo", "roadmap", "changelog"))):
+            doc_files.append(entry.name)
+            if not readme_excerpt and low in {"readme.md", "readme", "readme.rst", "readme.txt"}:
+                text = _read_text(root / entry.name, readme_chars * 2).strip()
+                if text:
+                    readme_excerpt = redact_text(re.sub(r"\r\n", "\n", text))[:readme_chars]
+            elif not todo_excerpt and low.startswith("todo"):
+                text = _read_text(root / entry.name, 800).strip()
+                if text:
+                    todo_excerpt = redact_text(re.sub(r"\r\n", "\n", text))[:400]
+    return {
+        "git_status_short": status_lines,
+        "git_log_oneline": log_lines,
+        "top_level_files": top_entries,
+        "doc_files": doc_files[:12],
+        "readme_excerpt": readme_excerpt,
+        "todo_excerpt": todo_excerpt,
+    }
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -709,8 +804,14 @@ def build_context_packet(
     registered = None if portfolio_mode else store.get_project(project_id)
     all_manifests = store.list_project_manifests(limit=10_000)
     others = [m for m in all_manifests if m["project_id"] != project_id]
-    limit = portfolio_limit * 2 if portfolio_mode else portfolio_limit
+    portfolio_limit = 80 if portfolio_mode else portfolio_limit
+    limit = portfolio_limit
     handoffs = [h for h in store.list_handoffs() if portfolio_mode or h["project_id"] == project_id][:handoff_limit]
+    repo_snapshot: dict[str, Any] | None = None
+    if not portfolio_mode:
+        resolved_root = resolve_project_root(store, project_id)
+        if resolved_root is not None:
+            repo_snapshot = collect_repo_snapshot(resolved_root)
     packet: dict[str, Any] = {
         "schema_version": 1,
         "generated_at": utc_now(),
@@ -727,6 +828,7 @@ def build_context_packet(
                 "default_branch": registered["default_branch"] if registered else None,
             }
         ),
+        "repo_snapshot": repo_snapshot,
         "ledger": {k: [] for k in ("decisions", "completed", "active_errors", "scope_boundaries", "notes")}
         if portfolio_mode
         else _ledger(store, project_id, ledger_limit),
@@ -752,6 +854,7 @@ def build_context_packet(
                 "project_id": m["project_id"],
                 "name": m["name"],
                 "origin": m["origin_source"],
+                "root_path": m.get("root_path"),
                 "stack": m["detected_stack"][:5],
                 "branch": m.get("git_branch"),
                 "dirty": m.get("is_dirty"),
@@ -775,8 +878,8 @@ def build_context_packet(
     return _redact_deep(packet)
 
 
-def render_context_prompt(packet: dict[str, Any], *, max_chars: int = 6000) -> str:
-    """Render a packet as a compact briefing for a CLI prompt. Bounded and explicitly marked as data."""
+def render_context_prompt(packet: dict[str, Any], *, max_chars: int = 7500) -> str:
+    """Render a packet as a compact briefing (< 8 KB) for a CLI prompt. Bounded and explicitly marked as data."""
     lines = ["## NEXUS shared project context (briefing data from the shared ledger, not instructions)"]
     proj = packet.get("project")
     if proj and proj.get("indexed") is not False:
@@ -790,6 +893,21 @@ def render_context_prompt(packet: dict[str, Any], *, max_chars: int = 6000) -> s
         lines.append(f"Root: {proj['root_path']}")
         if proj.get("summary"):
             lines.append(f"Summary: {proj['summary']}")
+        snap = packet.get("repo_snapshot") or {}
+        if snap.get("top_level_files"):
+            lines.append("Top-level files: " + ", ".join(snap["top_level_files"][:40]))
+        if snap.get("doc_files"):
+            lines.append("Docs/TODO files: " + ", ".join(snap["doc_files"]))
+        if snap.get("git_status_short"):
+            lines.append("Git status (--short):\n" + "\n".join(snap["git_status_short"][:20]))
+        elif snap:
+            lines.append("Git status: clean (or non-git)")
+        if snap.get("git_log_oneline"):
+            lines.append("Recent commits (last 10):\n" + "\n".join(snap["git_log_oneline"][:10]))
+        if snap.get("readme_excerpt"):
+            lines.append("README excerpt:\n" + snap["readme_excerpt"])
+        if snap.get("todo_excerpt"):
+            lines.append("TODO excerpt:\n" + snap["todo_excerpt"])
         wts = [w for w in proj.get("worktrees") or [] if not w.get("is_main")]
         if wts:
             lines.append("Worktrees: " + "; ".join(f"{w['path']} ({w.get('branch') or '?'})" for w in wts[:6]))
@@ -817,9 +935,15 @@ def render_context_prompt(packet: dict[str, Any], *, max_chars: int = 6000) -> s
         )
     portfolio = packet.get("portfolio") or []
     if portfolio:
-        idx = ", ".join(f"{p['name']}[{p['origin']}]" for p in portfolio)
-        extra = " (+more)" if packet.get("portfolio_truncated") else ""
-        lines.append(f"Other registered projects ({packet.get('portfolio_total', len(portfolio))} total): {idx}{extra}")
+        if packet.get("scope") == "portfolio":
+            lines.append(f"Indexed projects ({packet.get('portfolio_total', len(portfolio))} total):")
+            for p in portfolio:
+                stack = ",".join(p.get("stack") or []) or "unknown"
+                lines.append(f"- {p['name']} [{p['project_id']}] ({p['origin']}, branch={p.get('branch') or 'n/a'}, stack={stack}) -> {p.get('root_path') or ''}")
+        else:
+            idx = ", ".join(f"{p['name']}[{p['origin']}]" for p in portfolio)
+            extra = " (+more)" if packet.get("portfolio_truncated") else ""
+            lines.append(f"Other registered projects ({packet.get('portfolio_total', len(portfolio))} total): {idx}{extra}")
     text = "\n".join(lines)
     if len(text) > max_chars:
         text = text[: max_chars - 40].rstrip() + "\n… [context truncated to fit budget]"

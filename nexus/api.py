@@ -7,7 +7,8 @@ import json
 import os
 from pathlib import Path
 import threading
-from typing import Any, Literal
+import time
+from typing import Any, Callable, Literal
 
 from fastapi import Body, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -167,8 +168,58 @@ def create_app(
     provider_order: str | tuple[str, ...] | None = None,
     frontend_dist: Path | None = None,
     auto_unlock_live: bool = False,
+    auto_shutdown: bool = False,
+    shutdown_callback: Callable[[], None] | None = None,
 ) -> FastAPI:
     coordinator = Coordinator(database, local_tools=local_tools, provider_order=provider_order)
+    # UI lifecycle tracking for single-window auto-close (grace windows avoid killing server on reload).
+    lc_lock = threading.Lock()
+    lc_started_at = time.monotonic()
+    lc_clients: dict[str, float] = {}
+    lc_sse_count = 0
+    lc_had_client = False
+    lc_last_seen = lc_started_at
+    lc_closing_at: float | None = None
+    lc_shutdown_event = threading.Event()
+    _STARTUP_GRACE_S = 25.0
+    _RELOAD_GRACE_S = 5.5
+    _HEARTBEAT_TTL_S = 12.0
+
+    def _trigger_app_shutdown() -> None:
+        if lc_shutdown_event.is_set():
+            return
+        lc_shutdown_event.set()
+        try:
+            coordinator.orchestrator.cancel_all()
+        except Exception:  # noqa: BLE001
+            pass
+        if shutdown_callback is not None:
+            shutdown_callback()
+
+    if auto_shutdown:
+        def _lifecycle_watchdog() -> None:
+            while not lc_shutdown_event.wait(0.5):
+                now = time.monotonic()
+                with lc_lock:
+                    stale = [cid for cid, ts in lc_clients.items() if now - ts > _HEARTBEAT_TTL_S]
+                    for cid in stale:
+                        lc_clients.pop(cid, None)
+                    live = len(lc_clients)
+                    sse = lc_sse_count
+                    closing_at = lc_closing_at
+                    had = lc_had_client
+                    last_seen = lc_last_seen
+                if live > 0 or sse > 0:
+                    continue
+                if closing_at is not None and (now - closing_at) >= _RELOAD_GRACE_S:
+                    _trigger_app_shutdown()
+                    return
+                if had and (now - lc_started_at) >= _STARTUP_GRACE_S and (now - last_seen) >= _RELOAD_GRACE_S:
+                    _trigger_app_shutdown()
+                    return
+
+        threading.Thread(target=_lifecycle_watchdog, name="nexus-lifecycle", daemon=True).start()
+
     if auto_unlock_live:
         def _background_startup() -> None:
             try:
@@ -207,6 +258,50 @@ def create_app(
             "startup_complete": coordinator.startup_complete,
             "projects_indexed": coordinator.store.count_project_manifests(),
         }
+
+    @app.post("/api/lifecycle/heartbeat")
+    async def lifecycle_heartbeat(request: Request) -> dict[str, Any]:
+        nonlocal lc_had_client, lc_last_seen, lc_closing_at
+        client_id = "default"
+        try:
+            raw = await request.body()
+            if raw:
+                payload = json.loads(raw.decode("utf-8", errors="ignore"))
+                if isinstance(payload, dict) and payload.get("client_id"):
+                    client_id = str(payload["client_id"])[:80]
+        except ValueError:
+            pass
+        now = time.monotonic()
+        with lc_lock:
+            lc_clients[client_id] = now
+            lc_had_client = True
+            lc_last_seen = now
+            lc_closing_at = None
+            count = len(lc_clients)
+        return {"ok": True, "clients": count}
+
+    @app.post("/api/lifecycle/closing")
+    async def lifecycle_closing(request: Request) -> dict[str, Any]:
+        nonlocal lc_closing_at, lc_last_seen
+        client_id = None
+        try:
+            raw = await request.body()
+            if raw:
+                payload = json.loads(raw.decode("utf-8", errors="ignore"))
+                if isinstance(payload, dict) and payload.get("client_id"):
+                    client_id = str(payload["client_id"])[:80]
+        except ValueError:
+            pass
+        now = time.monotonic()
+        with lc_lock:
+            if client_id:
+                lc_clients.pop(client_id, None)
+            elif len(lc_clients) == 1:
+                lc_clients.clear()
+            lc_closing_at = now
+            lc_last_seen = now
+            remaining = len(lc_clients)
+        return {"ok": True, "remaining": remaining}
 
     # --- Shared cross-AI project registry -------------------------------------------------------------------------
     def _root_view(r: dict[str, Any]) -> dict[str, Any]:
@@ -487,17 +582,27 @@ def create_app(
         cursor = int(last_event_id) if last_event_id and last_event_id.isdigit() else after_id
 
         async def generator():
-            nonlocal cursor
-            # Send initial heartbeat so browser EventSource transitions to OPEN immediately.
-            yield ": nexus-sse-connected\n\n"
-            for _ in range(120):
-                if await request.is_disconnected():
-                    break
-                items = coordinator.store.list_events(after_id=cursor, limit=50)
-                for ev in items:
-                    cursor = int(ev["id"])
-                    yield f"id: {cursor}\nevent: nexus\ndata: {json.dumps(ev)}\n\n"
-                await asyncio.sleep(1.0)
+            nonlocal cursor, lc_sse_count, lc_had_client, lc_last_seen, lc_closing_at
+            with lc_lock:
+                lc_sse_count += 1
+                lc_had_client = True
+                lc_last_seen = time.monotonic()
+                lc_closing_at = None
+            try:
+                # Send initial heartbeat so browser EventSource transitions to OPEN immediately.
+                yield ": nexus-sse-connected\n\n"
+                for _ in range(120):
+                    if lc_shutdown_event.is_set() or await request.is_disconnected():
+                        break
+                    items = coordinator.store.list_events(after_id=cursor, limit=50)
+                    for ev in items:
+                        cursor = int(ev["id"])
+                        yield f"id: {cursor}\nevent: nexus\ndata: {json.dumps(ev)}\n\n"
+                    await asyncio.sleep(1.0)
+            finally:
+                with lc_lock:
+                    lc_sse_count = max(0, lc_sse_count - 1)
+                    lc_last_seen = time.monotonic()
 
         return StreamingResponse(generator(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
 

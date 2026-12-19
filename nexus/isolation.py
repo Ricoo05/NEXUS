@@ -69,6 +69,7 @@ def build_worker_env(
     *,
     worker_home: Path | None = None,
     allow_paid_api_env: bool = False,
+    safe_git_dir: Path | None = None,
 ) -> dict[str, str]:
     """Return a minimal environment stripping paid API keys unless explicitly authorized."""
     src = dict(os.environ if base_env is None else base_env)
@@ -83,6 +84,11 @@ def build_worker_env(
             if key.upper() in _PAID_API_ENV_VARS:
                 src.pop(key, None)
     if worker_home is not None:
+        if os.name == "nt":
+            git_cmd = r"C:\Program Files\Git\cmd"
+            cur_path = src.get("PATH", "")
+            if os.path.isdir(git_cmd) and git_cmd.casefold() not in cur_path.casefold():
+                src["PATH"] = f"{git_cmd};{cur_path}" if cur_path else git_cmd
         resolved = worker_home.resolve()
         roaming = resolved / "AppData" / "Roaming"
         local = resolved / "AppData" / "Local"
@@ -98,6 +104,14 @@ def build_worker_env(
         src["LOCALAPPDATA"] = str(local)
         src["TEMP"] = str(temp)
         src["TMP"] = str(temp)
+    if safe_git_dir is not None:
+        # Scoped solely to the selected project root so Git's dubious-ownership check
+        # works inside AppContainer without touching global config or using '*'.
+        src["GIT_OPTIONAL_LOCKS"] = "0"
+        src["GIT_TERMINAL_PROMPT"] = "0"
+        src["GIT_CONFIG_COUNT"] = "1"
+        src["GIT_CONFIG_KEY_0"] = "safe.directory"
+        src["GIT_CONFIG_VALUE_0"] = str(safe_git_dir.resolve()).replace("\\", "/")
     return src
 
 
@@ -351,6 +365,114 @@ def find_foreign_appcontainer_aces(path: Path, allowed_sids: Iterable[str]) -> l
     )
     found = set(_S_1_15_RE.findall(res.stdout))
     return sorted(found - allowed)
+
+
+_ACL_LOCK = threading.Lock()
+_ACL_REFCOUNTS: dict[tuple[str, str, str], int] = {}
+
+
+def is_safe_project_dir(path: Path, *, profile_root: Path | None = None) -> bool:
+    """True only when path is a real project directory — never a drive/home/system/AppData/auth-profile root."""
+    try:
+        resolved = path.resolve(strict=True)
+        if not resolved.is_dir():
+            return False
+        if resolved == Path(resolved.anchor):
+            return False
+        _reject_indirect_path(resolved)
+        norm = os.path.normcase(str(resolved))
+        forbidden_exact: list[Path] = [Path.home().resolve()]
+        for env_key in ("SYSTEMROOT", "WINDIR", "PROGRAMFILES", "PROGRAMFILES(X86)", "PROGRAMDATA", "APPDATA", "LOCALAPPDATA"):
+            val = os.environ.get(env_key)
+            if val:
+                forbidden_exact.append(Path(val).resolve())
+        for f in forbidden_exact:
+            fn = os.path.normcase(str(f))
+            if norm == fn:
+                return False
+        # Never allow granting access to Windows system dirs, Program Files, AppData, or NEXUS auth-profiles.
+        forbidden_trees = [
+            os.environ.get("SYSTEMROOT"),
+            os.environ.get("PROGRAMFILES"),
+            os.environ.get("PROGRAMFILES(X86)"),
+            os.environ.get("PROGRAMDATA"),
+            os.environ.get("APPDATA"),
+            os.environ.get("LOCALAPPDATA"),
+            str(profile_root) if profile_root is not None else None,
+        ]
+        for tree in forbidden_trees:
+            if not tree:
+                continue
+            tn = os.path.normcase(str(Path(tree).resolve()))
+            if norm == tn or norm.startswith(tn.rstrip("\\/") + os.sep):
+                return False
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def revoke_acl(path: Path, appcontainer_sid: str) -> None:
+    """Remove an explicit ACE for appcontainer_sid from path (non-fatal cleanup)."""
+    _require_windows()
+    try:
+        target = str(path.resolve(strict=True))
+    except OSError:
+        return
+    subprocess.run(
+        [_system_tool("icacls.exe"), target, "/remove:g", f"*{appcontainer_sid}"],
+        stdin=subprocess.DEVNULL,
+        timeout=30,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+
+@contextmanager
+def scoped_project_acl(
+    project_dir: Path,
+    appcontainer_sid: str,
+    *,
+    mode: str = "read",
+    profile_root: Path | None = None,
+) -> Iterator[Path]:
+    """Refcounted temporary ACL scoped strictly to one project directory and one AppContainer SID.
+
+    mode="read" grants ``(OI)(CI)(RX)``; mode="write" grants ``(OI)(CI)(M)``. Revokes cleanly when the
+    last concurrent user of (project_dir, sid, perm) exits.
+    """
+    _require_windows()
+    if mode not in {"read", "write"}:
+        raise ValueError(f"Unsupported project ACL mode: {mode!r}")
+    if not is_safe_project_dir(project_dir, profile_root=profile_root):
+        raise PermissionError(f"Refusing to grant AppContainer ACL on unsafe directory: {project_dir}")
+    perm = "(OI)(CI)(RX)" if mode == "read" else "(OI)(CI)(M)"
+    resolved = project_dir.resolve(strict=True)
+    key = (os.path.normcase(str(resolved)), appcontainer_sid, perm)
+    with _ACL_LOCK:
+        count = _ACL_REFCOUNTS.get(key, 0)
+        if count == 0:
+            res = subprocess.run(
+                [_system_tool("icacls.exe"), str(resolved), "/grant:r", f"*{appcontainer_sid}:{perm}"],
+                stdin=subprocess.DEVNULL,
+                timeout=60,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+            if res.returncode != 0:
+                raise RuntimeError(f"icacls grant failed on {resolved}: {res.stdout} {res.stderr}")
+        _ACL_REFCOUNTS[key] = count + 1
+    try:
+        yield resolved
+    finally:
+        with _ACL_LOCK:
+            remaining = _ACL_REFCOUNTS.get(key, 1) - 1
+            if remaining <= 0:
+                _ACL_REFCOUNTS.pop(key, None)
+                revoke_acl(resolved, appcontainer_sid)
+            else:
+                _ACL_REFCOUNTS[key] = remaining
 
 
 @contextmanager

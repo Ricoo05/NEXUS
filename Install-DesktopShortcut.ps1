@@ -127,6 +127,9 @@ function New-NexusShortcut {
 New-NexusShortcut -LinkPath $mainLink -Script (Join-Path $RepoRoot 'Start-NEXUS.ps1') -Description 'NEXUS // Industrial Command Matrix (Claude + Antigravity + Codex)'
 if ($IncludeStopShortcut) {
   New-NexusShortcut -LinkPath $stopLink -Script (Join-Path $RepoRoot 'Stop-NEXUS.ps1') -Description 'Stop the NEXUS server'
+} elseif (Test-Path -LiteralPath $stopLink) {
+  Remove-Item -LiteralPath $stopLink -Force
+  Write-Host "Removed redundant $stopLink (closing the NEXUS window now auto-stops the backend)." -ForegroundColor Yellow
 }
 Write-Host "Double-click '$Name' on your Desktop to launch."
 exit 0

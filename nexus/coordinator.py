@@ -206,8 +206,15 @@ class Coordinator:
         Enforces `ProviderExecutionMode.LOCAL_CLI`, zero foreign ACEs, sanitized env (paid API keys stripped),
         and Job Object process-tree cleanup. Never copies host credentials.
         """
+        from contextlib import nullcontext
         from .auth_setup import _prepare_profile_dir, default_profile_root
-        from .isolation import build_worker_env, persistent_appcontainer_profile, run_in_appcontainer
+        from .isolation import (
+            build_worker_env,
+            is_safe_project_dir,
+            persistent_appcontainer_profile,
+            run_in_appcontainer,
+            scoped_project_acl,
+        )
 
         profile_root = self.profile_root or default_profile_root()
 
@@ -216,26 +223,37 @@ class Coordinator:
             if adapter is None:
                 raise ValueError(f"unknown provider: {spec.provider}")
             require_execution_mode(adapter, ProviderExecutionMode.LOCAL_CLI)
+            mode = spec.access_mode if spec.access_mode in {"read", "write"} else "read"
             with persistent_appcontainer_profile(f"nexus.auth.{spec.provider}") as (profile_name, ac_sid, sid_str):
                 profile_dir, foreign = _prepare_profile_dir(spec.provider, profile_root, sid_str)
                 if foreign:
                     raise PermissionError(f"foreign AppContainer ACEs detected on {profile_dir}: {foreign}")
-                cwd = spec.cwd if (spec.cwd is not None and spec.cwd.is_dir() and spec.cwd.resolve().is_relative_to(profile_dir.resolve())) else profile_dir
-                env = build_worker_env(worker_home=profile_dir, allow_paid_api_env=False)
-                res = run_in_appcontainer(
-                    spec.argv,
-                    cwd,
-                    profile_name=profile_name,
-                    ac_sid=ac_sid,
-                    sid_str=sid_str,
-                    env=env,
-                    allow_paid_api_env=False,
-                    allow_internet=True,
-                    timeout_seconds=float(max(spec.timeout_seconds, 1)),
-                    on_line=on_line,
-                    cancel_event=spec.cancel_event,
+                use_project = spec.cwd is not None and is_safe_project_dir(spec.cwd, profile_root=profile_root)
+                acl_ctx = (
+                    scoped_project_acl(spec.cwd, sid_str, mode=mode, profile_root=profile_root)
+                    if use_project and spec.cwd is not None
+                    else nullcontext(profile_dir)
                 )
-            if res.exit_code != 0 and res.exit_code != 130 and res.stderr:
+                with acl_ctx as cwd:
+                    env = build_worker_env(
+                        worker_home=profile_dir,
+                        allow_paid_api_env=False,
+                        safe_git_dir=(cwd if use_project else None),
+                    )
+                    res = run_in_appcontainer(
+                        spec.argv,
+                        cwd,
+                        profile_name=profile_name,
+                        ac_sid=ac_sid,
+                        sid_str=sid_str,
+                        env=env,
+                        allow_paid_api_env=False,
+                        allow_internet=True,
+                        timeout_seconds=float(max(spec.timeout_seconds, 1)),
+                        on_line=on_line,
+                        cancel_event=spec.cancel_event,
+                    )
+            if (res.exit_code != 0 or not res.stdout.strip()) and res.exit_code != 130 and res.stderr:
                 for line in res.stderr.splitlines():
                     on_line(line)
             return 124 if res.timed_out else res.exit_code
@@ -296,6 +314,7 @@ class Coordinator:
                 eligible=lambda: set(self.eligible_provider_ids()),
                 gate=self._council_gate,
                 project_context=self._thread_project_context,
+                worktree_for=lambda project_id, _provider, _part: projects_mod.resolve_project_root(self.store, project_id),
             )
         return self._orchestrator
 

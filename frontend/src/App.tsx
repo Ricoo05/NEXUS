@@ -33,6 +33,44 @@ import {
 import type { ComposerConfig, FileDiffCard, ModelOption, ProviderExecutionMode, ProviderSelection, ThreadMessage, ThreadRecord } from './v2Types';
 
 const MAX_EVENTS = 500;
+const PROVIDER_ENABLED_KEY = 'nexus.v2.provider_enabled.v1';
+
+function readSavedEnabled(): Partial<Record<ProviderId, boolean>> {
+  try {
+    const raw = window.localStorage.getItem(PROVIDER_ENABLED_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    return parsed && typeof parsed === 'object' ? (parsed as Partial<Record<ProviderId, boolean>>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveEnabledPrefs(providers: Record<ProviderId, ProviderSelection>): void {
+  try {
+    window.localStorage.setItem(
+      PROVIDER_ENABLED_KEY,
+      JSON.stringify({
+        claude: providers.claude.enabled,
+        antigravity: providers.antigravity.enabled,
+        codex: providers.codex.enabled,
+      })
+    );
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function applySavedEnabled(
+  base: Record<ProviderId, ProviderSelection>,
+  saved: Partial<Record<ProviderId, boolean>>
+): Record<ProviderId, ProviderSelection> {
+  return {
+    claude: { ...base.claude, enabled: typeof saved.claude === 'boolean' ? saved.claude : base.claude.enabled },
+    antigravity: { ...base.antigravity, enabled: typeof saved.antigravity === 'boolean' ? saved.antigravity : base.antigravity.enabled },
+    codex: { ...base.codex, enabled: typeof saved.codex === 'boolean' ? saved.codex : base.codex.enabled },
+  };
+}
 
 export function App() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
@@ -58,7 +96,10 @@ export function App() {
   const [threads, setThreads] = useState<ThreadRecord[]>([]);
   const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
   const [composerText, setComposerText] = useState('');
-  const [composerConfig, setComposerConfig] = useState<ComposerConfig>(DEFAULT_COMPOSER_CONFIG);
+  const [composerConfig, setComposerConfig] = useState<ComposerConfig>(() => ({
+    ...DEFAULT_COMPOSER_CONFIG,
+    providers: applySavedEnabled(DEFAULT_COMPOSER_CONFIG.providers, readSavedEnabled()),
+  }));
   const [sending, setSending] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
   const activeRunRef = useRef<{ threadId: string; messageId?: string } | null>(null);
@@ -119,10 +160,11 @@ export function App() {
       setExecutionModes(res.executionModes);
       setPresetsOverride(res.presets);
       if (res.source === 'live_api' && res.presets.balanced) {
+        const saved = readSavedEnabled();
         setComposerConfig((prev) => ({
           ...prev,
           preset: 'balanced',
-          providers: { ...res.presets.balanced! },
+          providers: applySavedEnabled({ ...res.presets.balanced! }, saved),
         }));
       }
     });
@@ -178,6 +220,48 @@ export function App() {
       if (timer !== undefined) window.clearTimeout(timer);
     };
   }, [refreshCore]);
+
+  // Native single-window lifecycle: heartbeat while open, send closing beacon on pagehide/beforeunload.
+  useEffect(() => {
+    const clientId =
+      typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `tab-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const beat = () => {
+      void fetch('/api/lifecycle/heartbeat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ client_id: clientId }),
+        keepalive: true,
+      }).catch(() => {});
+    };
+    const closing = () => {
+      const payload = JSON.stringify({ client_id: clientId });
+      try {
+        if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+          navigator.sendBeacon('/api/lifecycle/closing', new Blob([payload], { type: 'application/json' }));
+          return;
+        }
+      } catch {
+        // fallback below
+      }
+      void fetch('/api/lifecycle/closing', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: payload,
+        keepalive: true,
+      }).catch(() => {});
+    };
+    beat();
+    const interval = window.setInterval(beat, 4000);
+    window.addEventListener('pagehide', closing);
+    window.addEventListener('beforeunload', closing);
+    return () => {
+      window.clearInterval(interval);
+      window.removeEventListener('pagehide', closing);
+      window.removeEventListener('beforeunload', closing);
+    };
+  }, []);
 
   useEffect(() => {
     if (drawerOpen && drawerTab === 'diffs') void refreshGit(activeProjectId);
@@ -513,7 +597,10 @@ export function App() {
           onStop={handleStop}
           sending={sending}
           config={composerConfig}
-          onConfigChange={setComposerConfig}
+          onConfigChange={(next) => {
+            saveEnabledPrefs(next.providers);
+            setComposerConfig(next);
+          }}
           catalog={catalog}
           catalogSource={catalogSource}
           executionModes={executionModes}
