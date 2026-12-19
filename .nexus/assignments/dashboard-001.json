@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "id": "dashboard-001",
+  "project_id": "nexus",
+  "provider": "antigravity",
+  "objective": "Build the accessible, read-only dashboard for the committed bootstrap API contract once worker isolation is verified.",
+  "dependencies": [],
+  "base_sha": "db184298cd33ee4a619110fac86501f7405aa6b9",
+  "worktree": "../NEXUS-worktrees/antigravity-dashboard",
+  "allowed_paths": ["frontend"],
+  "excluded_paths": [],
+  "deliverables": ["React dashboard consuming /api/v1/status and /api/v1/tasks"],
+  "acceptance_criteria": ["Only real API data is displayed", "Unavailable operations are disabled", "Accessible keyboard interaction"],
+  "verification_commands": [{"argv": ["pnpm", "test"], "cwd": "frontend", "timeout_seconds": 120}],
+  "status": "blocked",
+  "deadline_utc": "2026-12-26T23:59:59Z"
+}
