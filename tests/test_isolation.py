@@ -7,7 +7,6 @@ import unittest
 from pathlib import Path
 
 from nexus.isolation import (
-    _probe_env,
     _validate_contained_path,
     appcontainer_profile,
     build_worker_env,
@@ -15,17 +14,6 @@ from nexus.isolation import (
     harden_directory_acl,
     verify_appcontainer_boundary,
 )
-
-
-class ProbeEnvTests(unittest.TestCase):
-    def test_probe_env_keeps_only_the_system_powershell_module_path(self) -> None:
-        # Without PSModulePath, PowerShell inside the AppContainer cannot load ConvertTo-Json / New-Object.
-        with tempfile.TemporaryDirectory() as tmp:
-            env = _probe_env(Path(tmp) / "home")
-        module_path = Path(env["PSMODULEPATH"])
-        self.assertEqual(module_path.parts[-4:], ("System32", "WindowsPowerShell", "v1.0", "Modules"))
-        self.assertNotIn(";", env["PSMODULEPATH"])  # no user or Program Files module folders
-        self.assertNotIn("NEXUS_API_TOKEN", env)
 
 
 @unittest.skipUnless(os.name == "nt", "Windows AppContainer tests require Windows")

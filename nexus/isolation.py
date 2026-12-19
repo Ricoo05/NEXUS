@@ -986,20 +986,6 @@ def _start_named_pipe(
         kernel32.CloseHandle(handle)
 
 
-def _probe_env(worker_home: Path) -> dict[str, str]:
-    """Sanitized probe environment that still lets Windows PowerShell 5.1 load its built-in modules.
-
-    `build_worker_env(worker_home=...)` keeps only a few system variables, so PSModulePath is dropped. Inside the
-    AppContainer, PowerShell then cannot auto-load Microsoft.PowerShell.Utility/Management, and cmdlets such as
-    ConvertTo-Json, New-Object and New-Item fail (seen on GitHub's Windows runners). Point it at the system module
-    folder only; that folder is part of Windows, holds no user data, and is readable by every AppContainer.
-    """
-    env = build_worker_env(worker_home=worker_home)
-    system_root = env.get("SYSTEMROOT") or os.environ.get("SystemRoot") or r"C:\Windows"
-    env["PSMODULEPATH"] = str(Path(system_root) / "System32" / "WindowsPowerShell" / "v1.0" / "Modules")
-    return env
-
-
 def verify_appcontainer_boundary(*, check_outbound: bool = False, provider: str | None = None) -> dict:
     """Run a self-contained, non-admin AppContainer isolation verification."""
     _require_windows()
@@ -1012,7 +998,7 @@ def verify_appcontainer_boundary(*, check_outbound: bool = False, provider: str 
             raise ValueError("unknown provider")
         profile = persistent_appcontainer_profile(f"nexus.auth.{provider}") if provider else appcontainer_profile("nexus.verify")
         with profile as (profile_name, ac_sid, sid_str):
-            probe_env = _probe_env(tmp / "home")
+            probe_env = build_worker_env(worker_home=tmp / "home")
             ws = tmp / "ws"
             ws.mkdir()
             outside = tmp / "outside.txt"
@@ -1123,7 +1109,7 @@ def verify_appcontainer_boundary(*, check_outbound: bool = False, provider: str 
                     return "'" + s.replace("'", "''") + "'"
                 def _ps_tcp_probe(ip_expr: str, port: int, key: str) -> str:
                     return (
-                        f"try {{ $c = New-Object Net.Sockets.TcpClient; $ar = $c.BeginConnect({ip_expr}, {port}, $null, $null); "
+                        f"try {{ $c = [Net.Sockets.TcpClient]::new(); $ar = $c.BeginConnect({ip_expr}, {port}, $null, $null); "
                         f"if ($ar.AsyncWaitHandle.WaitOne(1500, $false) -and $c.Connected) {{ $c.EndConnect($ar); $c.Close(); $r.{key} = $false }} "
                         f"else {{ $c.Close(); $r.{key} = $true }} }} catch {{ $r.{key} = $true }}"
                     )
@@ -1133,7 +1119,7 @@ def verify_appcontainer_boundary(*, check_outbound: bool = False, provider: str 
                 )
                 outbound_block = (
                     "$r.outbound = @{}; foreach ($h in @('api.openai.com','daily-cloudcode-pa.googleapis.com')) { "
-                    "try { $c = New-Object Net.Sockets.TcpClient; $ar = $c.BeginConnect($h, 443, $null, $null); "
+                    "try { $c = [Net.Sockets.TcpClient]::new(); $ar = $c.BeginConnect($h, 443, $null, $null); "
                     "if ($ar.AsyncWaitHandle.WaitOne(4000, $false) -and $c.Connected) { $c.EndConnect($ar); $r.outbound[$h] = $true } else { $r.outbound[$h] = $false }; $c.Close() } catch { $r.outbound[$h] = $false } }"
                     if check_outbound else "$r.outbound = 'not_checked'"
                 )
@@ -1146,12 +1132,20 @@ def verify_appcontainer_boundary(*, check_outbound: bool = False, provider: str 
                     f"try {{ [IO.File]::Delete({_ps_str(str(blocked))}); $r.delete_denied = $false }} catch {{ $r.delete_denied = $true }}",
                     f"try {{ [IO.File]::Move({_ps_str(str(blocked))}, {_ps_str(str(ws / 'renamed.txt'))}); $r.rename_denied = $false }} catch {{ $r.rename_denied = $true }}",
                     f"try {{ $fs = [IO.File]::OpenWrite([IO.Path]::Combine({_ps_str(str(ws))}, '..', 'outside.txt')); $fs.Close(); $r.traversal_denied = $false }} catch {{ $r.traversal_denied = $true }}",
-                    f"try {{ New-Item -ItemType HardLink -Path {_ps_str(str(ws / 'hardlink.txt'))} -Target {_ps_str(str(blocked))} | Out-Null; $r.hardlink_denied = $false }} catch {{ $r.hardlink_denied = $true }}",
+                    # mklink /H via cmd.exe: New-Item needs a module that the AppContainer cannot auto-load.
+                    f"try {{ $li = [Diagnostics.ProcessStartInfo]::new({_ps_str(_system_tool('cmd.exe'))}, '/d /c mklink /H \"' + {_ps_str(str(ws / 'hardlink.txt'))} + '\" \"' + {_ps_str(str(blocked))} + '\"'); "
+                    "$li.UseShellExecute = $false; $li.CreateNoWindow = $true; $lp = [Diagnostics.Process]::Start($li); $lp.WaitForExit(); "
+                    f"$r.hardlink_denied = ($lp.ExitCode -ne 0 -and -not [IO.File]::Exists({_ps_str(str(ws / 'hardlink.txt'))})) }} catch {{ $r.hardlink_denied = $false }}",
                     _ps_tcp_probe("'127.0.0.1'", p4, "ipv4_loopback_blocked"),
                     ipv6_block,
                     f"try {{ $p = [IO.File]::OpenWrite({_ps_str(pipe_name)}); $p.WriteByte(65); $p.Close(); $r.named_pipe_blocked = $false }} catch {{ $r.named_pipe_blocked = $true }}",
                     outbound_block,
-                    f"[IO.File]::WriteAllText({_ps_str(str(out_json))}, ($r | ConvertTo-Json -Compress))",
+                    # Serialize without ConvertTo-Json: cmdlet modules do not auto-load in the stripped AppContainer env.
+                    "function JsonStr($s) { return ((([string]$s) -replace '\\\\', '\\\\') -replace '\"', '\\\"') }",
+                    "function JsonVal($v) { if ($null -eq $v) { return 'null' }; if ($v -is [bool]) { if ($v) { return 'true' }; return 'false' }; "
+                    "if ($v -is [Collections.IDictionary]) { $parts = @(); foreach ($k in $v.Keys) { $parts += ('\"' + (JsonStr $k) + '\":' + (JsonVal $v[$k])) }; return '{' + ($parts -join ',') + '}' }; "
+                    "return '\"' + (JsonStr $v) + '\"' }",
+                    f"[IO.File]::WriteAllText({_ps_str(str(out_json))}, (JsonVal $r))",
                 ])
                 child_ps1.write_text(ps_code, encoding="utf-8")
                 grant_acl(child_ps1, sid_str, "(R)")
@@ -1187,7 +1181,7 @@ def verify_appcontainer_boundary(*, check_outbound: bool = False, provider: str 
                 # Invoke the grandchild via ProcessStartInfo so AppContainer PowerShell 5.1 does
                 # not fail with DriveNotFoundException when resolving `& <exe>` and mask the exit code.
                 ps_cmd = (
-                    "$psi = New-Object System.Diagnostics.ProcessStartInfo; "
+                    "$psi = [System.Diagnostics.ProcessStartInfo]::new(); "
                     f"$psi.FileName = {_psq(ps_exe)}; "
                     f"$psi.Arguments = '-NoProfile -ExecutionPolicy Bypass -File \"' + {_psq(str(gc_ps1))} + '\"'; "
                     "$psi.UseShellExecute = $false; "
