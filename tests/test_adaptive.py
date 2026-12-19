@@ -464,3 +464,15 @@ class FreshChatApiTests(unittest.TestCase):
             self.assertFalse(client.get("/api/v1/settings").json()["settings"]["fresh_chat_per_topic"])
             off = client.post(f"/api/threads/{thread['id']}/topic-check", json={"prompt": "Plan a three day itinerary for Kyoto covering temples, food markets and gardens"}).json()
             self.assertFalse(off["enabled"])
+
+
+class TopicCheckBoundsTests(unittest.TestCase):
+    def test_huge_prompt_is_cheap(self) -> None:
+        orch = make(ScriptedRunner({p: ("text", 0.0) for p in ORDER}))
+        thread = orch.create_thread("demo", "t")
+        a = orch.post_message(thread["id"], {"simulate": True, "mode": "single", "prompt": "Explain how the SQLite write ahead log works in detail please"})
+        orch.wait(a["message_id"], timeout=20)
+        t0 = time.monotonic()
+        out = orch.check_topic(thread["id"], "kyoto temples gardens " * 200_000)
+        self.assertLess(time.monotonic() - t0, 2.0)
+        self.assertIn("shift", out)

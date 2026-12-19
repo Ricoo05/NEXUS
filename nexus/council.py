@@ -548,7 +548,8 @@ class Orchestrator:
                 (a.get("text") for a in (m.get("agents") or {}).values() if a.get("status") == "ok" and a.get("text")), "")
             recent.append(str(answer or ""))
         changed = bool(project_id) and project_id != thread["project_id"] and "all-projects" not in {project_id, thread["project_id"]}
-        check = detect_topic_shift(recent, prompt, project_changed=changed)
+        # bounded work: the check must stay cheap even for a pasted megabyte prompt
+        check = detect_topic_shift([t[:4000] for t in recent], prompt[:8000], project_changed=changed)
         return {**check.as_dict(), "enabled": bool(self.fresh_topic()), "project_id": thread["project_id"]}
 
     def post_message(self, thread_id: str, body: Mapping[str, Any]) -> dict[str, Any]:
