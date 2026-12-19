@@ -1,9 +1,18 @@
 import { useEffect, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight, FileDiff, Loader2, Sparkles } from 'lucide-react';
 import { EXECUTION_MODES, modelLabel, providerDisplay } from '../models';
+import { isProviderId } from '../providers';
 import { PROVIDER_DOT } from '../providers';
 import type { FileDiffCard, ModelOption, ProviderContribution, ThreadMessage } from '../v2Types';
 import { MarkdownView } from './MarkdownView';
+
+function isStragglerCut(c: ProviderContribution): boolean {
+  return c.status === 'skipped' || c.errorCode === 'straggler_cut';
+}
+
+function displayProviderName(id: string): string {
+  return isProviderId(id) ? providerDisplay(id) : id;
+}
 
 interface Props {
   messages: ThreadMessage[];
@@ -125,7 +134,9 @@ function CompareAccordion({ contributions, catalog }: { contributions: ProviderC
                       {modelLabel(catalog, c.model)} · {c.effort}
                     </span>
                   </div>
-                  {c.error || c.errorCode ? (
+                  {isStragglerCut(c) ? (
+                    <div className="text-xs italic text-zinc-400">Cut to save time.</div>
+                  ) : c.error || c.errorCode ? (
                     <div className="text-xs text-red-300">{c.error || c.errorCode}</div>
                   ) : (
                     <div className="text-[12.5px] leading-relaxed text-zinc-300">
@@ -154,7 +165,11 @@ function CompareAccordion({ contributions, catalog }: { contributions: ProviderC
                       {typeof c.latencyMs === 'number' ? ` · ${c.latencyMs}ms` : ''}
                     </span>
                   </div>
-                  <MarkdownView content={c.error || c.errorCode ? `**Error:** ${c.error || c.errorCode}` : c.content || '_No response body._'} />
+                  {isStragglerCut(c) ? (
+                    <div className="text-xs italic text-zinc-400">Cut to save time.</div>
+                  ) : (
+                    <MarkdownView content={c.error || c.errorCode ? `**Error:** ${c.error || c.errorCode}` : c.content || '_No response body._'} />
+                  )}
                 </div>
               );
             })()
@@ -232,11 +247,13 @@ export function ThreadCanvas({ messages, catalog, activeProjectName, onUseStarte
 
           const thinking = (msg.contributions ?? []).filter((c) => c.status === 'thinking');
           const errored = (msg.contributions ?? []).filter((c) => c.status === 'error');
+          const cutMembers = (msg.contributions ?? []).filter((c) => isStragglerCut(c));
           const elapsedSec = msg.streaming && msg.startedAtMs ? Math.max(0, Math.floor((nowMs - msg.startedAtMs) / 1000)) : null;
+          const effortEntries = Object.entries(msg.routing?.effort_adjustments ?? {});
           return (
             <div key={msg.id} className="min-w-0">
-              {/* Quiet Live Progress & Error Pills */}
-              {(thinking.length > 0 || (msg.streaming && errored.length > 0)) && (
+              {/* Quiet Live Progress, Cut, & Error Pills */}
+              {(thinking.length > 0 || (msg.streaming && (errored.length > 0 || cutMembers.length > 0))) && (
                 <div className="mb-3 space-y-1.5">
                   <div className="flex flex-wrap items-center gap-2">
                     {thinking.map((c) => (
@@ -250,6 +267,15 @@ export function ThreadCanvas({ messages, catalog, activeProjectName, onUseStarte
                         <span className="font-mono text-[10.5px] text-zinc-500">
                           {modelLabel(catalog, c.model)} · {c.effort}
                         </span>
+                      </span>
+                    ))}
+                    {msg.streaming && cutMembers.map((c) => (
+                      <span
+                        key={c.provider}
+                        className="inline-flex items-center gap-1.5 rounded-full border border-[#262932] bg-[#13151B] px-2.5 py-1 text-[11.5px] text-zinc-400"
+                      >
+                        <span>{providerDisplay(c.provider)}</span>
+                        <span className="font-mono text-[10px] text-zinc-500">cut to save time</span>
                       </span>
                     ))}
                     {msg.streaming && errored.map((c) => (
@@ -270,6 +296,52 @@ export function ThreadCanvas({ messages, catalog, activeProjectName, onUseStarte
                         </div>
                       ))}
                     </div>
+                  )}
+                </div>
+              )}
+
+              {/* Unobtrusive Adaptive Routing & Consensus Badges */}
+              {(msg.routing || (!msg.streaming && msg.consensus)) && (
+                <div className="mb-2 flex flex-wrap items-center gap-1.5 font-mono text-[10.5px] text-zinc-400">
+                  {msg.routing && (
+                    <span
+                      title={msg.routing.reason}
+                      className="inline-flex items-center gap-1 rounded-full border border-[#262932] bg-[#14161B] px-2 py-0.5 text-zinc-300"
+                    >
+                      <span>{msg.routing.requested}</span>
+                      <span className="text-zinc-500">→</span>
+                      <span>{msg.routing.resolved}</span>
+                    </span>
+                  )}
+                  {msg.routing?.reason && (
+                    <span className="max-w-full truncate text-zinc-500" title={msg.routing.reason}>
+                      {msg.routing.reason}
+                    </span>
+                  )}
+                  {effortEntries.length > 0 && (
+                    <span className="rounded-full border border-[#252832] bg-[#12141A] px-2 py-0.5 text-zinc-400">
+                      effort: {effortEntries.map(([p, ef]) => `${displayProviderName(p)}=${ef}`).join(', ')}
+                    </span>
+                  )}
+                  {!msg.streaming && msg.consensus && (
+                    <span className="rounded-full border border-[#262932] bg-[#14161B] px-2 py-0.5 text-zinc-300">
+                      consensus: {msg.consensus.level} ({msg.consensus.score.toFixed(2)})
+                    </span>
+                  )}
+                  {!msg.streaming && msg.consensus?.outliers && msg.consensus.outliers.length > 0 && (
+                    <span className="rounded-full border border-amber-500/25 bg-amber-500/10 px-2 py-0.5 text-amber-300/90">
+                      outlier: {msg.consensus.outliers.map(displayProviderName).join(', ')}
+                    </span>
+                  )}
+                  {!msg.streaming && msg.skippedSynthesis === 'high_consensus' && (
+                    <span className="rounded-full border border-emerald-500/25 bg-emerald-500/10 px-2 py-0.5 text-emerald-300/90">
+                      fast-path
+                    </span>
+                  )}
+                  {!msg.streaming && msg.degradedSynthesis && (
+                    <span className="rounded-full border border-amber-500/25 bg-amber-500/10 px-2 py-0.5 text-amber-300/90">
+                      central fallback
+                    </span>
                   )}
                 </div>
               )}
@@ -333,7 +405,7 @@ export function ThreadCanvas({ messages, catalog, activeProjectName, onUseStarte
               )}
 
               {/* Collapsible Compare Accordion */}
-              {!msg.streaming && msg.contributions && (msg.mode === 'council' || msg.mode === 'parallel_split') && (
+              {!msg.streaming && msg.contributions && (msg.mode === 'auto' || msg.mode === 'council' || msg.mode === 'parallel_split') && (
                 <CompareAccordion contributions={msg.contributions} catalog={catalog} />
               )}
 

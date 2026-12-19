@@ -7,6 +7,7 @@ import type {
   ExecutionModeV2,
   FailoverHop,
   FileDiffCard,
+  MessageRouting,
   ModelCatalogResponse,
   ModelOption,
   PresetKey,
@@ -14,6 +15,7 @@ import type {
   ProviderExecutionMode,
   ProviderSelection,
   ReasoningEffort,
+  SynthesisConsensus,
   ThreadMessage,
   ThreadRecord,
 } from './v2Types';
@@ -169,6 +171,44 @@ function normalizeContractThread(raw: Record<string, unknown>): ThreadRecord | n
   };
 }
 
+function parseRouting(raw: unknown): MessageRouting | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const r = raw as Record<string, unknown>;
+  if (typeof r.requested !== 'string' && typeof r.resolved !== 'string') return undefined;
+  const adjustments: Record<string, string> = {};
+  if (r.effort_adjustments && typeof r.effort_adjustments === 'object') {
+    for (const [k, v] of Object.entries(r.effort_adjustments as Record<string, unknown>)) {
+      if (typeof v === 'string' && v) adjustments[k] = v;
+    }
+  }
+  return {
+    requested: String(r.requested ?? 'auto'),
+    resolved: String(r.resolved ?? ''),
+    reason: String(r.reason ?? ''),
+    order: Array.isArray(r.order) ? r.order.map(String) : undefined,
+    effort_adjustments: Object.keys(adjustments).length ? adjustments : undefined,
+  };
+}
+
+function parseConsensus(raw: unknown): SynthesisConsensus | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const c = raw as Record<string, unknown>;
+  if (typeof c.score !== 'number' && typeof c.level !== 'string') return undefined;
+  const centrality: Record<string, number> = {};
+  if (c.centrality && typeof c.centrality === 'object') {
+    for (const [k, v] of Object.entries(c.centrality as Record<string, unknown>)) {
+      if (typeof v === 'number') centrality[k] = v;
+    }
+  }
+  return {
+    score: typeof c.score === 'number' ? c.score : 0,
+    level: String(c.level ?? 'single'),
+    central: typeof c.central === 'string' ? c.central : null,
+    outliers: Array.isArray(c.outliers) ? c.outliers.map(String) : [],
+    centrality: Object.keys(centrality).length ? centrality : undefined,
+  };
+}
+
 /** Expand a CONTRACT.md §2 message object (one turn = user prompt + synthesis/agents) into UI messages. */
 export function expandContractMessage(raw: Record<string, unknown>): ThreadMessage[] {
   const id = String(raw.id ?? `msg-${Date.now()}`);
@@ -228,6 +268,8 @@ export function expandContractMessage(raw: Record<string, unknown>): ThreadMessa
   }
 
   const status = String(raw.status ?? 'done');
+  const routing = parseRouting(raw.routing);
+  const consensus = parseConsensus(synth?.consensus);
   const assistantMsg: ThreadMessage = {
     id,
     role: 'assistant',
@@ -239,6 +281,11 @@ export function expandContractMessage(raw: Record<string, unknown>): ThreadMessa
     simulated,
     contributions,
     synthesisBasis: synth && Array.isArray(synth.basis) ? synth.basis.map(String) : undefined,
+    routing,
+    consensus,
+    synthesizer: synth && typeof synth.synthesizer === 'string' ? synth.synthesizer : null,
+    skippedSynthesis: synth && typeof synth.skipped_synthesis === 'string' ? synth.skipped_synthesis : null,
+    degradedSynthesis: synth && typeof synth.degraded === 'string' ? synth.degraded : null,
     failover: Array.isArray(raw.failover) ? (raw.failover as FailoverHop[]) : undefined,
     diffs: diffs.length ? diffs : undefined,
     diffSummary: diffObj?.summary,
@@ -632,15 +679,21 @@ async function consumeContractSse(
         current = { ...current, synthesisStarted: true, content: current.content + String(data.text ?? '') };
         callbacks.onAssistantUpdate(current);
         break;
-      case 'synthesis_done':
+      case 'synthesis_done': {
+        const consensus = parseConsensus(data.consensus);
         current = {
           ...current,
           synthesisStarted: true,
           content: typeof data.text === 'string' && data.text ? data.text : current.content,
           synthesisBasis: Array.isArray(data.basis) ? data.basis.map(String) : current.synthesisBasis,
+          consensus: consensus ?? current.consensus,
+          synthesizer: typeof data.synthesizer === 'string' ? data.synthesizer : current.synthesizer,
+          skippedSynthesis: typeof data.skipped_synthesis === 'string' ? data.skipped_synthesis : current.skippedSynthesis,
+          degradedSynthesis: typeof data.degraded === 'string' ? data.degraded : current.degradedSynthesis,
         };
         callbacks.onAssistantUpdate(current);
         break;
+      }
       case 'diff_ready': {
         const diffObj = data.diff as { parts?: Array<Record<string, unknown>>; summary?: string } | undefined;
         if (diffObj?.parts) {
