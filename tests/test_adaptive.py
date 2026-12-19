@@ -476,3 +476,24 @@ class TopicCheckBoundsTests(unittest.TestCase):
         out = orch.check_topic(thread["id"], "kyoto temples gardens " * 200_000)
         self.assertLess(time.monotonic() - t0, 2.0)
         self.assertIn("shift", out)
+
+
+class TelemetryOrderingTests(unittest.TestCase):
+    def test_concurrent_outcomes_persist_in_order(self) -> None:
+        """Codex finding: two updates for one provider could be saved out of order, leaving a stale snapshot on disk."""
+        saved: list[dict[str, float]] = []
+
+        def slow_save(_provider: str, snap: dict[str, float]) -> None:
+            time.sleep(0.002 * (1 + int(snap["runs"]) % 3))  # uneven delays make reordering likely without the fix
+            saved.append(dict(snap))
+
+        orch = make(ScriptedRunner({}), telemetry_save=slow_save)
+        threads = [threading.Thread(target=orch._note_outcome, args=("claude", AgentOutcome(status="ok", duration_ms=100 + i))) for i in range(40)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        runs = [snap["runs"] for snap in saved]
+        self.assertEqual(runs, sorted(runs))                       # persisted strictly in update order
+        self.assertEqual(saved[-1], orch.provider_stats()["claude"])  # last write on disk == final in-memory state
+        self.assertEqual(len(saved), 40)

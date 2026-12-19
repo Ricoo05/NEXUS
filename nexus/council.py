@@ -492,6 +492,7 @@ class Orchestrator:
         # Process-local telemetry from real outcomes (never invented): runs, ok, rolling average duration per provider.
         self._stats: dict[str, dict[str, float]] = {}
         self._telemetry_save = telemetry_save
+        self._telemetry_lock = threading.Lock()
         self.fresh_topic = fresh_topic
         if telemetry_load is not None:
             try:  # persisted history survives restarts; a corrupt or missing table must never block startup
@@ -754,21 +755,25 @@ class Orchestrator:
             return  # skipped/cancelled members say nothing about the provider's reliability
         if outcome.error_code == "cancelled":
             return
-        with self._lock:
-            s = self._stats.setdefault(provider, {"runs": 0.0, "ok": 0.0, "avg_ms": 0.0})
-            s["runs"] += 1
-            if outcome.status == "ok":
-                s["ok"] += 1
-                s["avg_ms"] = float(outcome.duration_ms) if s["ok"] <= 1 else 0.7 * s["avg_ms"] + 0.3 * float(outcome.duration_ms)
-            if s["runs"] > self.TELEMETRY_WINDOW:
-                s["runs"] *= 0.5
-                s["ok"] *= 0.5
-            snapshot = dict(s)
-        if self._telemetry_save is not None:
-            try:
-                self._telemetry_save(provider, snapshot)
-            except Exception:  # noqa: BLE001 - telemetry is best-effort
-                pass
+        # The update AND its save happen under one lock, so two near-simultaneous outcomes for the same provider can never
+        # persist their snapshots out of order (the older snapshot overwriting the newer one). The in-memory lock is held only for
+        # the update itself, so readers are never blocked behind a disk write.
+        with self._telemetry_lock:
+            with self._lock:
+                s = self._stats.setdefault(provider, {"runs": 0.0, "ok": 0.0, "avg_ms": 0.0})
+                s["runs"] += 1
+                if outcome.status == "ok":
+                    s["ok"] += 1
+                    s["avg_ms"] = float(outcome.duration_ms) if s["ok"] <= 1 else 0.7 * s["avg_ms"] + 0.3 * float(outcome.duration_ms)
+                if s["runs"] > self.TELEMETRY_WINDOW:
+                    s["runs"] *= 0.5
+                    s["ok"] *= 0.5
+                snapshot = dict(s)
+            if self._telemetry_save is not None:
+                try:
+                    self._telemetry_save(provider, snapshot)
+                except Exception:  # noqa: BLE001 - telemetry is best-effort
+                    pass
 
     def provider_stats(self) -> dict[str, dict[str, float]]:
         with self._lock:
