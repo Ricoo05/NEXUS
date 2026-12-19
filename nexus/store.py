@@ -13,6 +13,10 @@ from typing import Any
 from .redaction import redact_text
 
 VALID_PROVIDERS = {"claude", "codex", "antigravity"}
+_SECRET_FIELDS = frozenset({
+    "password", "secret", "api_key", "access_token", "refresh_token", "authorization",
+    "openai_api_key", "anthropic_api_key", "gemini_api_key", "google_api_key", "codex_access_token",
+})
 VALID_ORIGINS = ("codex", "antigravity", "claude", "local")
 VALID_TASK_STATUSES = {"planned", "ready", "leased", "running", "review", "done", "blocked", "cancelled"}
 THREAD_MODES = {"council", "parallel_split", "failover", "single"}
@@ -394,7 +398,12 @@ class Store:
         if isinstance(value, list):
             return [cls._thread_json(item) for item in value]
         if isinstance(value, dict):
-            return {key: cls._thread_json(item) for key, item in value.items()}
+            # Bare values in structured fields do not include the "key=" prefix
+            # that redact_text looks for in free text.
+            return {
+                redact_text(str(key)): "[REDACTED]" if str(key).casefold() in _SECRET_FIELDS else cls._thread_json(item)
+                for key, item in value.items()
+            }
         return value
 
     def save_message(self, message: dict[str, Any]) -> None:

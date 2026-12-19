@@ -82,3 +82,52 @@ class TelemetryTests(unittest.TestCase):
             self.assertNotIn("private example", str(tuple(rows[0])))
             db.execute("INSERT INTO provider_telemetry VALUES ('codex', 5, 1, 'invalid', 'bad')")
         self.assertEqual(store.load_provider_telemetry(), {"claude": stats})
+
+    def test_message_and_replay_redact_nested_fields(self):
+        store = Store(self.path)
+        tid = store.create_thread("demo")["id"]
+        message = {
+            "id": "m", "thread_id": tid, "mode": "single", "status": "done", "simulated": True,
+            "prompt": "password=example-secret", "topic": {"shift": True, "reason": "different project"},
+            "agents": {"claude": {"text": "api_key=example-secret", "usage": {"input_tokens": 3},
+                                  "details": [{"ACCESS_TOKEN": "example-secret"}]}},
+        }
+        store.save_message(message)
+        store.append_event("m", {"event": "message_done", "message": message})
+        with closing(store.connect()) as db:
+            for row in db.execute("SELECT payload FROM nexus_messages UNION ALL SELECT payload FROM nexus_message_events"):
+                self.assertNotIn("example-secret", row[0])
+                self.assertIn("[REDACTED]", row[0])
+        saved = store.get_message("m")
+        self.assertEqual(saved["topic"], message["topic"])
+        self.assertEqual(saved["agents"]["claude"]["usage"]["input_tokens"], 3)
+        self.assertEqual(store.list_message_events("m")[0]["message"], saved)
+
+    def test_topic_check_and_simulated_message_do_not_record_telemetry(self):
+        from fastapi.testclient import TestClient
+        from nexus.api import create_app
+
+        with TestClient(create_app(self.path)) as client:
+            tid = client.post("/api/threads", json={"project_id": "demo"}).json()["id"]
+            path = f"/api/threads/{tid}"
+            for prompt in (None, "  ", 42, [], {}):
+                self.assertEqual(client.post(path + "/topic-check", json={"prompt": prompt}).status_code, 422)
+            for project in ("demo", "other"):
+                body = {"simulate": True, "mode": "single", "project_id": project,
+                        "prompt": "Explain database checkpoints password=example-secret"}
+                probe = client.post(path + "/topic-check", json={"prompt": body["prompt"], "project_id": project})
+                self.assertEqual(probe.status_code, 200)
+                self.assertNotIn("example-secret", probe.text)
+                reply = client.post(path + "/messages", json=body)
+                self.assertEqual(reply.status_code, 202)
+                mid = reply.json()["message_id"]
+                stream = client.get(path + "/stream", params={"message_id": mid})
+                self.assertIn("message_done", stream.text)
+                self.assertNotIn("example-secret", stream.text)
+        store = Store(self.path)
+        self.assertEqual(store.load_provider_telemetry(), {})
+        self.assertEqual(len(store.list_messages(tid)), 2)
+        self.assertEqual(store.get_message(mid)["topic"], {
+            "shift": True, "score": 0, "reason": "different project",
+            "fresh_context": True, "new_thread_suggested": True,
+        })
