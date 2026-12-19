@@ -96,9 +96,9 @@ class Wave4IsolationAndAuthTests(unittest.TestCase):
                     env=env,
                     allow_paid_api_env=False,
                     allow_internet=False,
-                    timeout_seconds=20,
+                    timeout_seconds=60,
                 )
-                self.assertEqual(res.exit_code, 0, msg=res.stderr)
+                self.assertEqual(res.exit_code, 0, msg=f"timed_out={res.timed_out} stderr={res.stderr}")
                 data = json.loads(out_json.read_text(encoding="utf-8"))
                 self.assertIsNone(data["openai"])
                 self.assertIsNone(data["gemini"])

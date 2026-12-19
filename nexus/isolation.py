@@ -1063,7 +1063,18 @@ def verify_appcontainer_boundary(*, check_outbound: bool = False) -> dict:
                 parent_code = "import subprocess,sys; raise SystemExit(subprocess.call([sys.argv[1],'-NoProfile','-ExecutionPolicy','Bypass','-File',sys.argv[2]]))"
                 gc_argv = [py_exe, "-B", "-c", parent_code, ps_exe, str(gc_ps1)]
             else:
-                gc_argv = [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", f"& {_psq(ps_exe)} -NoProfile -ExecutionPolicy Bypass -File {_psq(str(gc_ps1))}; exit $LASTEXITCODE"]
+                # Invoke the grandchild via ProcessStartInfo so AppContainer PowerShell 5.1 does
+                # not fail with DriveNotFoundException when resolving `& <exe>` and mask the exit code.
+                ps_cmd = (
+                    "$psi = New-Object System.Diagnostics.ProcessStartInfo; "
+                    f"$psi.FileName = {_psq(ps_exe)}; "
+                    f"$psi.Arguments = '-NoProfile -ExecutionPolicy Bypass -File \"' + {_psq(str(gc_ps1))} + '\"'; "
+                    "$psi.UseShellExecute = $false; "
+                    "$p = [System.Diagnostics.Process]::Start($psi); "
+                    "$p.WaitForExit(); "
+                    "exit $p.ExitCode"
+                )
+                gc_argv = [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd]
             gc_res = run_in_appcontainer(
                 gc_argv,
                 ws,
@@ -1071,7 +1082,7 @@ def verify_appcontainer_boundary(*, check_outbound: bool = False) -> dict:
                 ac_sid=ac_sid,
                 sid_str=sid_str,
                 allow_internet=True,
-                timeout_seconds=15,
+                timeout_seconds=30,
             )
 
             grandchild_denied = (
