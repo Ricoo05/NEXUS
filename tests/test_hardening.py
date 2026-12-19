@@ -186,3 +186,97 @@ class CleanupQuarantineTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def make_live(runner):
+    """An orchestrator whose messages are NOT simulated (dispatch gate ready), so teardown failures count."""
+    from nexus.council import Gate, InMemoryThreadStore, Orchestrator
+    from nexus.model_catalog import load_catalog
+    return Orchestrator(InMemoryThreadStore(), live_runner=runner, sim_runner=runner, catalog=load_catalog(paths=[]),
+                        provider_order=lambda: ORDER, eligible=lambda: set(ORDER), gate=lambda: Gate(True, ""))
+
+
+def post_live(orch, body):
+    thread = orch.create_thread("demo", "t")
+    accepted = orch.post_message(thread["id"], body)
+    return thread, orch.wait(accepted["message_id"], timeout=20)
+
+
+class FailedTeardownTests(unittest.TestCase):
+    """Codex: a failed teardown must not be muted as an ordinary cut outcome; the project fails closed until an operator clears it."""
+
+    class RaisingOnCancel(ScriptedRunner):
+        def __init__(self, script, exc):
+            super().__init__(script)
+            self.exc = exc
+
+        def run(self, request, emit):
+            if request.provider == "codex" and request.role != "synthesizer":
+                while not request.cancel_event.is_set():
+                    time.sleep(0.01)
+                raise self.exc  # the isolation layer raises when ACL revocation / job draining fails
+            return super().run(request, emit)
+
+    SCRIPT = {"claude": ("alpha beta gamma delta " * 5, 0.0), "antigravity": ("one two three four " * 5, 0.05)}
+
+    def _cut_run(self, exc):
+        orch = make_live(self.RaisingOnCancel(self.SCRIPT, exc))
+        orch.STRAGGLER_GRACE_MIN_S = 0.2
+        thread, msg = post_live(orch, {"prompt": "Audit the production design and compare approaches.", "mode": "auto"})
+        return orch, thread, msg
+
+    def test_failed_acl_revocation_on_a_cut_worker_quarantines_the_project(self) -> None:
+        orch, thread, msg = self._cut_run(PermissionError("AppContainer access remains after revocation"))
+        self.assertEqual(msg["agents"]["codex"]["error_code"], "straggler_cut")            # still reported neutrally to the user
+        self.assertEqual(msg["cleanup"]["status"], "failed")                                # but the failure is NOT muted
+        self.assertEqual(msg["cleanup"]["failures"][0]["provider"], "codex")
+        self.assertIn("cleanup_failed", [e["event"] for e in orch.store.list_events(msg["id"])])
+        self.assertIn("demo", orch.quarantine_status()["failed"])
+        with self.assertRaises(ApiError) as ctx:
+            orch.post_message(thread["id"], {"mode": "single", "prompt": "do something real now please"})
+        self.assertEqual((ctx.exception.status, ctx.exception.payload["error"]), (409, "cleanup_failed"))
+        sim = orch.post_message(thread["id"], {"simulate": True, "mode": "single", "prompt": "simulations never touch the project"})
+        orch.wait(sim["message_id"], timeout=20)                                            # simulated runs are not blocked
+        self.assertTrue(orch.clear_quarantine("demo"))                                      # operator verified access is gone
+        self.assertFalse(orch.clear_quarantine("demo"))
+        again = orch.post_message(thread["id"], {"mode": "single", "prompt": "now a real run is allowed again"})
+        self.assertEqual(orch.wait(again["message_id"], timeout=20)["status"], "done")
+
+    def test_timeout_and_cleanup_error_codes_also_count(self) -> None:
+        orch, _thread, msg = self._cut_run(TimeoutError("AppContainer job still has active processes"))
+        self.assertEqual(msg["cleanup"]["status"], "failed")
+
+        class CodeRunner(ScriptedRunner):
+            def run(self, request, emit):
+                return AgentOutcome(status="failed", error_code="acl_cleanup_failed", text="")
+
+        orch2 = make_live(CodeRunner({}))
+        _t, msg2 = post_live(orch2, {"prompt": "a single focused request please", "mode": "single", "primary": "claude"})
+        self.assertEqual(msg2["cleanup"]["status"], "failed")
+
+    def test_ordinary_runner_errors_do_not_quarantine(self) -> None:
+        class Broken(ScriptedRunner):
+            def run(self, request, emit):
+                raise ValueError("cannot parse provider output")  # not an isolation/teardown error
+
+        orch = make_live(Broken({}))
+        _t, msg = post_live(orch, {"prompt": "a single focused request please", "mode": "single", "primary": "claude"})
+        self.assertNotIn("cleanup", msg)
+        self.assertEqual(orch.quarantine_status()["failed"], {})
+
+    def test_simulated_runs_never_quarantine(self) -> None:
+        orch = make(self.RaisingOnCancel(self.SCRIPT, PermissionError("x")))
+        orch.STRAGGLER_GRACE_MIN_S = 0.2
+        post(orch, {"prompt": "Audit the production design and compare approaches.", "mode": "auto"})
+        self.assertEqual(orch.quarantine_status()["failed"], {})
+
+
+class QuarantineApiTests(unittest.TestCase):
+    def test_endpoints(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            client = TestClient(create_app(Path(tmp) / "n.sqlite3"))
+            status = client.get("/api/v1/quarantine").json()
+            self.assertEqual((status["failed"], status["pending"]), ({}, {}))
+            self.assertEqual(client.post("/api/v1/quarantine/clear", json={"project_id": "demo"}).json(), {"project_id": "demo", "cleared": False})
+            self.assertEqual(client.post("/api/v1/quarantine/clear", json={"project_id": 7}).status_code, 422)
+            self.assertEqual(client.post("/api/v1/quarantine/clear", json={}, headers={"Origin": "https://evil.example"}).status_code, 403)

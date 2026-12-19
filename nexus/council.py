@@ -494,6 +494,9 @@ class Orchestrator:
         self._telemetry_save = telemetry_save
         self._telemetry_lock = threading.Lock()
         self._quarantine: dict[str, int] = {}
+        self._failed_quarantine: dict[str, dict[str, Any]] = {}   # project -> why a teardown failed; cleared only by an operator
+        self._cleanup_failures: dict[str, list[dict[str, str]]] = {}  # message id -> failures seen while it ran
+        self._cut_errors: dict[str, list[str]] = {}
         self.fresh_topic = fresh_topic
         if telemetry_load is not None:
             try:  # persisted history survives restarts; a corrupt or missing table must never block startup
@@ -608,6 +611,11 @@ class Orchestrator:
 
         if not simulate:
             with self._lock:
+                failed = dict(self._failed_quarantine.get(str(project_id), {}))
+            if failed:
+                raise ApiError(409, "cleanup_failed", project_id=str(project_id), since=failed.get("since"), provider=failed.get("provider"),
+                               message="a worker's teardown failed in this project; an operator must verify access is revoked and clear the quarantine")
+            with self._lock:
                 blocked = str(project_id) in self._quarantine
             if blocked:
                 raise ApiError(409, "cleanup_pending", project_id=str(project_id),
@@ -721,7 +729,15 @@ class Orchestrator:
         finally:
             try:
                 unfinished = self._join_cut(message["id"])  # cancelled workers must finish their ACL/process cleanup before 'done'
-                if unfinished:
+                with self._lock:
+                    join_errors = self._cut_errors.pop(message["id"], [])
+                if join_errors and not message["simulated"]:
+                    self._record_cleanup_failure(message, "unknown", "worker future ended with " + ", ".join(sorted(set(join_errors))))
+                with self._lock:
+                    failures = list(self._cleanup_failures.pop(message["id"], []))
+                if failures:
+                    message["cleanup"] = {"status": "failed", "failures": failures}
+                if unfinished and not failures:
                     message["cleanup"] = {"status": "incomplete", "pending_workers": len(unfinished)}
                     self._quarantine_until_done(str(message.get("project_id") or ""), unfinished)
                     self._emit(message, "cleanup_incomplete", pending_workers=len(unfinished), project_id=message.get("project_id"))
@@ -737,6 +753,26 @@ class Orchestrator:
                     done.set()
 
     JOIN_CUT_TIMEOUT_S = 10.0
+    # A runner reports a failed teardown by raising (isolation raises PermissionError / TimeoutError / WinError) or by returning one of these codes.
+    CLEANUP_ERROR_CODES = frozenset({"cleanup_failed", "teardown_failed", "acl_cleanup_failed", "acl_revoke_failed"})
+
+    def _record_cleanup_failure(self, message: dict[str, Any], provider: str, reason: str) -> None:
+        """Fail closed: a worker whose teardown failed may still hold access to the project, and the orchestrator cannot verify the
+        ACLs itself, so the project refuses live runs until an operator clears it. Never silently treated as an ordinary cut outcome."""
+        project_id = str(message.get("project_id") or "")
+        entry = {"provider": provider, "reason": reason[:160]}
+        with self._lock:
+            self._cleanup_failures.setdefault(message["id"], []).append(entry)
+            self._failed_quarantine.setdefault(project_id, {"since": utc_now_iso(), "message_id": message["id"], **entry})
+        self._emit(message, "cleanup_failed", provider=provider, reason=entry["reason"], project_id=project_id)
+
+    def quarantine_status(self) -> dict[str, Any]:
+        with self._lock:
+            return {"failed": {k: dict(v) for k, v in self._failed_quarantine.items()}, "pending": dict(self._quarantine)}
+
+    def clear_quarantine(self, project_id: str) -> bool:
+        with self._lock:
+            return self._failed_quarantine.pop(project_id, None) is not None
 
     def _join_cut(self, message_id: str, timeout: float | None = None) -> list[Any]:
         """Wait for cancelled workers to finish their ACL/process cleanup. Returns the futures that did NOT finish in time."""
@@ -745,7 +781,11 @@ class Orchestrator:
             futures = self._cut_futures.pop(message_id, [])
         if not futures:
             return []
-        _done, pending = wait(futures, timeout=self.JOIN_CUT_TIMEOUT_S if timeout is None else timeout)
+        done, pending = wait(futures, timeout=self.JOIN_CUT_TIMEOUT_S if timeout is None else timeout)
+        errored = [type(f.exception()).__name__ for f in done if not f.cancelled() and f.exception() is not None]
+        if errored:
+            with self._lock:
+                self._cut_errors.setdefault(message_id, []).extend(errored)
         return list(pending)
 
     def _quarantine_until_done(self, project_id: str, futures: list[Any]) -> None:
@@ -871,14 +911,24 @@ class Orchestrator:
             else:
                 self._emit(message, "agent_delta", provider=request.provider, text=text, channel=channel, part_id=request.part_id)
 
+        raised: Exception | None = None
         try:
             outcome = runner.run(request, emit)
         except DispatchUnavailable:
             raise
         except Exception as exc:  # noqa: BLE001
+            raised = exc
             outcome = AgentOutcome(status="failed", error_code="runner_error", text=redact_text(f"{type(exc).__name__}: {exc}")[:300])
         with self._lock:
             muted = (message["id"], request.provider) in self._cut
+        if not message["simulated"]:
+            teardown_code = outcome.error_code in self.CLEANUP_ERROR_CODES
+            # An isolation error (OSError family incl. PermissionError/TimeoutError) while shutting down is a failed teardown, and so is
+            # ANY exception from a worker that was cancelled: nobody is looking at a cut member any more, so it must not be swallowed.
+            teardown_exc = raised is not None and (isinstance(raised, (OSError, TimeoutError)) or muted)
+            if teardown_code or teardown_exc:
+                why = outcome.error_code if teardown_code else f"{type(raised).__name__}: {raised}"
+                self._record_cleanup_failure(message, request.provider, redact_text(str(why)))
         if muted:
             return outcome
         if not message["simulated"]:
