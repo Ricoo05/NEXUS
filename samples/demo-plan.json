@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "project_id": "sample-web-api",
+  "description": "Example non-overlapping cross-provider DAG plan for NEXUS.",
+  "tasks": [
+    {
+      "id": "api-contract",
+      "provider": "codex",
+      "objective": "Design REST API endpoints, validation schemas, and unit tests.",
+      "dependencies": [],
+      "allowed_paths": ["backend/", "tests/backend/"]
+    },
+    {
+      "id": "ui-dashboard",
+      "provider": "antigravity",
+      "objective": "Implement responsive React dashboard and Vitest component tests.",
+      "dependencies": [],
+      "allowed_paths": ["frontend/", "docs/"]
+    },
+    {
+      "id": "cross-review",
+      "provider": "antigravity",
+      "objective": "Independent read-only review of backend diff, security boundaries, and browser QA.",
+      "dependencies": ["api-contract", "ui-dashboard"],
+      "allowed_paths": [".nexus/reports/"]
+    }
+  ]
+}
