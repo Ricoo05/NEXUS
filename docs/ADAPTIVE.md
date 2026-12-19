@@ -23,6 +23,7 @@ The decision is recorded in `message.routing`:
   `status: "skipped", error_code: "straggler_cut"`.
 - **Consensus fast path:** if answers agree (similarity >= 0.6) the most central answer is returned without a synthesis call
   (`synthesis.skipped_synthesis = "high_consensus"`).
+- **Split by fit:** `parallel_split` in auto runs assigns enumerated items by specialty (backend->codex, frontend/docs->antigravity) with balanced load.
 - **Synthesis** runs at medium effort on the most reliable/fast provider; if it fails the answer closest to the group is returned
   (`synthesis.degraded = "synthesis_failed"`).
 - `synthesis.consensus` = `{score, level, central, outliers, centrality}` so the UI can show how much the models agreed.

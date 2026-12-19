@@ -214,3 +214,21 @@ class AutoModeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SplitFitTests(unittest.TestCase):
+    def test_items_go_to_specialists_and_load_stays_balanced(self) -> None:
+        from nexus.council import split_tasks
+        prompt = "Do:\n- optimize the SQL schema\n- polish the React CSS layout\n- add the API endpoint\n- update the docs page"
+        parts = split_tasks(prompt, ALL, adaptive=True)
+        by = {p["provider"]: p["task"] for p in parts}
+        self.assertIn("SQL schema", by["codex"])
+        self.assertIn("React CSS", by["antigravity"])
+        counts = [t.count("\n") + 1 for t in by.values()]
+        self.assertLessEqual(max(counts) - min(counts), 1)
+        self.assertEqual([p["part_id"] for p in parts], [f"p{i + 1}" for i in range(len(parts))])
+
+    def test_default_split_is_unchanged(self) -> None:
+        from nexus.council import split_tasks
+        parts = split_tasks("- one\n- two", ALL)
+        self.assertEqual([p["provider"] for p in parts], ["claude", "antigravity"])

@@ -404,11 +404,29 @@ def compose_prompt(history: Sequence[Mapping[str, Any]], context: str, prompt: s
 _ITEM_RE = re.compile(r"^\s*(?:\d+[.)]|[-*\u2022])\s+(.+\S)\s*$")
 
 
-def split_tasks(prompt: str, providers: Sequence[str]) -> list[dict[str, str]]:
-    """Deterministically split a multi-part request into one part per provider (round-robin over list items).
-    Without a list, fall back to implement / test / review slices."""
+def _assign_by_fit(items: Sequence[str], providers: Sequence[str]) -> list[tuple[str, list[str]]]:
+    """Give each item to the provider whose specialty fits it, keeping the load balanced (never more than one item ahead)."""
+    loads: dict[str, list[str]] = {p: [] for p in providers}
+    for item in items:
+        domains = classify_task(item).domains
+        preferred = next((DOMAIN_AFFINITY[d] for d in domains if DOMAIN_AFFINITY.get(d) in loads), None)
+        lightest = min(len(v) for v in loads.values())
+        if preferred is not None and len(loads[preferred]) <= lightest:
+            target = preferred
+        else:
+            target = next(p for p in providers if len(loads[p]) == lightest)
+        loads[target].append(item)
+    return [(p, loads[p]) for p in providers if loads[p]]
+
+
+def split_tasks(prompt: str, providers: Sequence[str], *, adaptive: bool = False) -> list[dict[str, str]]:
+    """Deterministically split a multi-part request into one part per provider (round-robin over list items;
+    ``adaptive`` assigns by specialty instead). Without a list, fall back to implement / test / review slices."""
     items = [m.group(1) for line in prompt.splitlines() if (m := _ITEM_RE.match(line))]
     providers = list(providers)
+    if len(items) >= 2 and adaptive and len(providers) >= 2:
+        return [{"part_id": f"p{i + 1}", "provider": provider, "task": "\n".join(f"- {t}" for t in bucket)}
+                for i, (provider, bucket) in enumerate(_assign_by_fit(items, providers))]
     if len(items) >= 2:
         buckets: list[list[str]] = [[] for _ in range(min(len(providers), len(items)))]
         for i, item in enumerate(items):
@@ -958,7 +976,7 @@ class Orchestrator:
         return "medium" if "medium" in allowed and current in {"high", "xhigh", "max"} else current
 
     def _mode_split(self, message: dict[str, Any], runner: AgentRunner, base: str, chain: list[str], history: list[dict[str, Any]]) -> None:
-        parts = split_tasks(message["prompt"], chain)
+        parts = split_tasks(message["prompt"], chain, adaptive=bool(message.get("routing")))
         requests: list[tuple[dict[str, str], AgentRequest]] = []
         for part in parts:
             scope = (
