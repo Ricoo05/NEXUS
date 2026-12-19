@@ -1,0 +1,21 @@
+[package]
+name = "nexus-desktop"
+version = "0.3.0"
+description = "NEXUS // Industrial Command Matrix - Tauri v2 native shell"
+edition = "2021"
+# Tauri v2 needs a current stable toolchain. NEXUS targets Rust 1.94+ (check: `rustc --version`).
+rust-version = "1.94"
+resolver = "3"
+publish = false
+
+[lib]
+name = "nexus_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+# "tray-icon" powers the Rust-side TrayIconBuilder (the tray is NOT declared in tauri.conf.json).
+tauri = { version = "2", features = ["tray-icon", "image-png", "image-ico"] }
+tauri-plugin-global-shortcut = "2"

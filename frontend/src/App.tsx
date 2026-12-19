@@ -21,7 +21,7 @@ import { CommandPalette } from './components/CommandPalette';
 import { ComposerDock, type ComposerHandle } from './components/ComposerDock';
 import { FailoverPanel } from './components/FailoverPanel';
 import { FailoverSequencer } from './components/FailoverSequencer';
-import { HudBar } from './components/HudBar';
+import { HudBar, isTauri } from './components/HudBar';
 import { LogDrawer } from './components/LogDrawer';
 import { ALL_PROJECTS, ProjectExplorer } from './components/ProjectExplorer';
 import { TaskGraphView } from './components/TaskGraphView';
@@ -352,6 +352,29 @@ export function App() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
+  // Native shell (Tauri) -> UI events: tray "Rescan Projects" and the global Ctrl+Shift+N shortcut.
+  const rescanRef = useRef(handleRescan);
+  rescanRef.current = handleRescan;
+  useEffect(() => {
+    if (!isTauri()) return undefined;
+    let cancelled = false;
+    const unlisteners: Array<() => void> = [];
+    void import('@tauri-apps/api/event')
+      .then(async ({ listen }) => {
+        const subs = await Promise.all([
+          listen('nexus://rescan', () => void rescanRef.current()),
+          listen('nexus://focus-composer', () => composer.current?.focus()),
+        ]);
+        if (cancelled) subs.forEach((off) => off());
+        else unlisteners.push(...subs);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+      unlisteners.forEach((off) => off());
+    };
   }, []);
 
   const providers = status?.providers ?? [];

@@ -6,3 +6,9 @@ __pycache__/
 .env
 node_modules/
 dist/
+
+# Tauri / launcher runtime
+src-tauri/target/
+src-tauri/gen/
+.nexus/logs/
+.nexus/run/

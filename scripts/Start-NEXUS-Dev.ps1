@@ -1,11 +1,12 @@
-# One-command local launcher for NEXUS (loopback-only backend + Vite Command Center UI).
+# Developer launcher: loopback backend + Vite dev server with hot reload.
+# (Day-to-day desktop use: .\Start-NEXUS.ps1 at the repo root.)
 param(
   [int]$ApiPort = 8765,
   [int]$UiPort = 5173
 )
 
 $ErrorActionPreference = "Stop"
-$RepoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
+$RepoRoot = Split-Path -Parent $PSScriptRoot
 $VenvPython = Join-Path $RepoRoot ".venv\Scripts\python.exe"
 if (-not (Test-Path $VenvPython)) {
   if ($env:NEXUS_PYTHON -and (Test-Path $env:NEXUS_PYTHON)) {

@@ -1,28 +1,45 @@
 # NEXUS — Cross-Provider Engineering Orchestrator
 
-**NEXUS** coordinates **OpenAI Codex CLI** and **Google Antigravity CLI (`agy.exe`)** side by side using official subscription-backed CLIs, deterministic DAG scheduling, autonomous bidirectional quota-aware failover, transactional SQLite WAL state, cross-agent review, and a real-time **Command Center** dashboard.
+**NEXUS** coordinates **Claude Code**, **Google Antigravity CLI (`agy.exe`)** and **OpenAI Codex CLI** side by side (default failover order `claude -> antigravity -> codex`) using official subscription-backed CLIs, deterministic DAG scheduling, autonomous bidirectional quota-aware failover, transactional SQLite WAL state, cross-agent review, and a real-time **Command Center** dashboard.
 
 > **Security invariant (fail-closed):** Production agent dispatch remains **`dispatch_ready: false` (`isolation_unavailable`)** until in-container provider authentication and complete process-tree/IPC isolation are verified. Quota and billing remain **`unknown`** unless officially exposed. Separately billed API fallback is **disabled by default** (`paid_api_fallback: false`).
 
 ## Quick Start (Windows 11)
 
-```powershell
-.\start-nexus.ps1
-```
-
-Or run the two services manually:
+One-time setup, then a Desktop icon:
 
 ```powershell
-# 1. Loopback coordinator API (http://127.0.0.1:8765)
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements-lock.txt
-.\.venv\Scripts\python.exe -m nexus
-
-# 2. Command Center UI (http://127.0.0.1:5173, proxied to /api -> 127.0.0.1:8765)
-cd frontend
-pnpm install
-pnpm dev
+powershell -ExecutionPolicy Bypass -File .\Install-DesktopShortcut.ps1 -IncludeStopShortcut
 ```
+
+Double-click **NEXUS** on the Desktop (or run `.\Start-NEXUS.ps1`). It builds the UI on first run, starts the loopback
+backend + UI as one hidden process (logs in `.nexus\logs\`, PID in `.nexus\run\`), waits for `/health`, and opens the Command
+Matrix in an Edge App Mode window (falls back to Chrome, then your default browser). It never starts a second server, and it
+indexes `%USERPROFILE%\Documents\Codex` plus this repo (override with `NEXUS_WORKSPACE_ROOTS`, e.g. `codex=C:\path;local=D:\repos`).
+Stop it with `.\Stop-NEXUS.ps1`. Developer mode with hot reload: `.\scripts\Start-NEXUS-Dev.ps1`.
+
+Verify everything on your machine in one run (zero-token provider checks, native tests, live scan, shortcut, launcher smoke test):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\Verify-NEXUS-Windows.ps1
+```
+
+### Native shell (optional): Tauri v2
+
+`src-tauri/` wraps the built UI in a frameless native window with a system tray (`Show NEXUS`, `Rescan Projects`, `Open Logs`, `Quit`)
+and a global `Ctrl+Shift+N` shortcut (focuses the command composer; a key conflict is logged, never fatal). Requires **Rust 1.94+**
+and the Microsoft **WebView2** runtime (preinstalled on Windows 11). The shell talks to the backend on `127.0.0.1:8765`, so start
+that first (`.\Start-NEXUS.ps1 -NoBrowser`).
+
+```powershell
+cargo install tauri-cli --version "^2" --locked
+cd frontend; pnpm install; pnpm build; cd ..
+cargo tauri dev      # or: cargo tauri build  (NSIS installer)
+```
+
+Closing the window hides it to the tray; use the tray **Quit** to exit. Regenerate the icon set with `python scripts/make_icon.py`.
 
 ## Official In-Container Authentication (Never Copy Host Credentials)
 
