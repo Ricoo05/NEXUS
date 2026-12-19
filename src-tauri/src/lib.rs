@@ -21,6 +21,38 @@ const MAIN_WINDOW: &str = "main";
 /// UI events (listened to in `frontend/src/App.tsx`).
 const EVENT_RESCAN: &str = "nexus://rescan";
 const EVENT_FOCUS_COMPOSER: &str = "nexus://focus-composer";
+const MIN_API_TOKEN_LEN: usize = 32;
+
+fn default_api_token_path() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("NEXUS_API_TOKEN_FILE") {
+        let p = PathBuf::from(explicit);
+        if !p.as_os_str().is_empty() {
+            return Some(p);
+        }
+    }
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
+    Some(
+        PathBuf::from(home)
+            .join(".nexus")
+            .join("runtime")
+            .join("api_token"),
+    )
+}
+
+fn read_api_token_header_from(path: &std::path::Path) -> Option<String> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.len() < MIN_API_TOKEN_LEN {
+        return None;
+    }
+    Some(format!("Bearer {trimmed}"))
+}
+
+#[tauri::command]
+fn get_api_token_header() -> Option<String> {
+    let path = default_api_token_path()?;
+    read_api_token_header_from(&path)
+}
 
 /// Set once the tray icon exists. Without a tray there is no way to bring a hidden window back,
 /// so closing the window then quits instead of hiding to the tray.
@@ -155,6 +187,7 @@ pub fn run() {
                 })
                 .build(),
         )
+        .invoke_handler(tauri::generate_handler![get_api_token_header])
         .setup(|app| {
             match build_tray(app.handle()) {
                 Ok(()) => TRAY_READY.store(true, Ordering::SeqCst),
@@ -182,4 +215,26 @@ pub fn run() {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_api_token_header_from;
+
+    #[test]
+    fn reads_valid_api_token_header_only() {
+        let dir = std::env::temp_dir().join(format!("nexus-tauri-tok-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let file = dir.join("api_token");
+        assert!(read_api_token_header_from(&file).is_none());
+        std::fs::write(&file, "short\n").unwrap();
+        assert!(read_api_token_header_from(&file).is_none());
+        std::fs::write(&file, "0123456789abcdef0123456789abcdef0123\n").unwrap();
+        assert_eq!(
+            read_api_token_header_from(&file).as_deref(),
+            Some("Bearer 0123456789abcdef0123456789abcdef0123")
+        );
+        let _ = std::fs::remove_file(&file);
+        let _ = std::fs::remove_dir(&dir);
+    }
 }

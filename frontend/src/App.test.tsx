@@ -1,7 +1,13 @@
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App';
-import { authFetch, setAuthHeadersProvider } from './auth';
+import { authFetch, getAuthHeaders, setAuthHeadersProvider } from './auth';
+
+vi.mock('@tauri-apps/api/core', () => ({
+  invoke: vi.fn(async (cmd: string) =>
+    cmd === 'get_api_token_header' ? 'Bearer tauri-ipc-token-0123456789abcdef0123' : null
+  ),
+}));
 
 class MockEventSource {
   onopen: (() => void) | null = null;
@@ -773,6 +779,16 @@ describe('NEXUS V2 Codex-style Desktop UI', () => {
         fireEvent.click(screen.getByTitle('Rescan workspace projects'));
       });
       expect(await screen.findByRole('heading', { name: /Sign in to NEXUS/i })).toBeTruthy();
+
+      // Default Tauri IPC fallback (when __TAURI_INTERNALS__ exists and no override provider is registered)
+      setAuthHeadersProvider(null);
+      (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+      try {
+        const hdrs = await getAuthHeaders();
+        expect(hdrs.Authorization).toBe('Bearer tauri-ipc-token-0123456789abcdef0123');
+      } finally {
+        delete (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__;
+      }
     } finally {
       setAuthHeadersProvider(null);
     }

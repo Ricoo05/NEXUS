@@ -17,15 +17,28 @@ export function setAuthHeadersProvider(provider: AuthHeadersProvider | null): vo
   headersProvider = provider;
 }
 
-/** Return extra request headers (empty in same-origin cookie mode unless a desktop provider is registered). */
+/** Return extra request headers (empty in same-origin cookie mode; uses Tauri Rust IPC when inside the native shell). */
 export async function getAuthHeaders(): Promise<Record<string, string>> {
-  if (!headersProvider) return {};
-  try {
-    const headers = await headersProvider();
-    return headers && typeof headers === 'object' ? { ...headers } : {};
-  } catch {
-    return {};
+  if (headersProvider) {
+    try {
+      const headers = await headersProvider();
+      return headers && typeof headers === 'object' ? { ...headers } : {};
+    } catch {
+      return {};
+    }
   }
+  if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+    try {
+      const { invoke } = await import('@tauri-apps/api/core');
+      const headerValue = await invoke<string | null>('get_api_token_header');
+      if (typeof headerValue === 'string' && headerValue.startsWith('Bearer ')) {
+        return { Authorization: headerValue };
+      }
+    } catch {
+      return {};
+    }
+  }
+  return {};
 }
 
 export function subscribeAuthRequired(listener: () => void): () => void {
