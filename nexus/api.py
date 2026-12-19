@@ -7,12 +7,13 @@ import os
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import FastAPI, Header, HTTPException, Query, Request
+from fastapi import Body, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from .council import ApiError
 from .coordinator import Coordinator
 from .isolation import verify_appcontainer_boundary
 from .planning import normalized_path
@@ -478,6 +479,57 @@ def create_app(
                 await asyncio.sleep(1.0)
 
         return StreamingResponse(generator(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
+
+    # --- V2: model catalog, persistent threads, combined-intelligence runs (collab/CONTRACT.md) -------------------------
+    def _api_error(exc: ApiError) -> JSONResponse:
+        return JSONResponse(status_code=exc.status, content=exc.payload)
+
+    @app.get("/api/models")
+    def list_models() -> dict[str, Any]:
+        return coordinator.models_payload()
+
+    @app.post("/api/models/probe")
+    def probe_model_flags() -> dict[str, Any]:
+        """Zero-token: runs `<cli> --help` for each installed provider CLI to confirm the model/effort flags exist."""
+        return {"probed": coordinator.probe_cli_flags(), "models": coordinator.models_payload()}
+
+    @app.post("/api/threads", status_code=201)
+    def create_thread(body: dict[str, Any] = Body(default_factory=dict)):
+        try:
+            return coordinator.orchestrator.create_thread(str(body.get("project_id") or ""), str(body.get("title") or ""))
+        except ApiError as exc:
+            return _api_error(exc)
+
+    @app.get("/api/threads")
+    def list_threads(project_id: str | None = Query(default=None, max_length=200), limit: int = Query(default=50, ge=1, le=200)) -> dict[str, Any]:
+        return {"threads": coordinator.thread_store.list_threads(project_id, limit)}
+
+    @app.get("/api/threads/{thread_id}")
+    def get_thread(thread_id: str):
+        try:
+            return coordinator.orchestrator.thread_view(thread_id)
+        except ApiError as exc:
+            return _api_error(exc)
+
+    @app.post("/api/threads/{thread_id}/messages", status_code=202)
+    def post_thread_message(thread_id: str, body: dict[str, Any] = Body(...)):
+        try:
+            return coordinator.orchestrator.post_message(thread_id, body)
+        except ApiError as exc:
+            return _api_error(exc)
+
+    @app.get("/api/threads/{thread_id}/stream")
+    def stream_thread(
+        thread_id: str,
+        message_id: str | None = Query(default=None, max_length=64),
+        last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
+    ):
+        cursor = int(last_event_id) if last_event_id and last_event_id.isdigit() else 0
+        try:
+            generator = coordinator.orchestrator.stream(thread_id, message_id, cursor)
+        except ApiError as exc:
+            return _api_error(exc)
+        return StreamingResponse(generator, media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
     @app.get("/api/v1/git/status")
     def git_status(project_id: str | None = Query(default=None), diff_base: str | None = Query(default=None)) -> dict[str, Any]:
