@@ -1,28 +1,517 @@
-"""Read-only local monitoring API. Provider dispatch deliberately fails closed."""
+"""NEXUS local loopback API (v1): read-only status + full coordinator, SSE events, and safety gates."""
+from __future__ import annotations
+
+import asyncio
+import json
 from pathlib import Path
-from fastapi import FastAPI
-from .store import Store
+from typing import Any
+
+from fastapi import FastAPI, Header, HTTPException, Query, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
+
+from .coordinator import Coordinator
+from .failover import FailoverController
+from .isolation import verify_appcontainer_boundary
+from .planning import normalized_path
+from .router import ROUTING_MODES
+from .store import VALID_PROVIDERS, utc_now
+from .worktrees import inspect_repository
+
+_LOCAL_ORIGINS = [
+    "http://127.0.0.1:5173",
+    "http://localhost:5173",
+    "http://127.0.0.1:8765",
+    "http://localhost:8765",
+]
 
 
-def create_app(database: Path) -> FastAPI:
-    store = Store(database)
-    app = FastAPI(title="NEXUS", version="0.1.0")
+class ProjectCreate(BaseModel):
+    id: str = Field(min_length=1, max_length=64)
+    name: str = Field(min_length=1, max_length=120)
+    repo_path: str = Field(min_length=1, max_length=400)
+    default_branch: str = Field(default="main", min_length=1, max_length=80)
+
+
+class MasterPromptRequest(BaseModel):
+    project_id: str = Field(default="default", min_length=1, max_length=64)
+    prompt: str = Field(min_length=1, max_length=4000)
+
+
+class TaskCreate(BaseModel):
+    id: str = Field(min_length=1, max_length=64)
+    project_id: str = Field(default="default", min_length=1, max_length=64)
+    provider: str
+    objective: str = Field(min_length=1, max_length=2000)
+    dependencies: list[str] = Field(default_factory=list)
+    allowed_paths: list[str] = Field(default_factory=list)
+    excluded_paths: list[str] = Field(default_factory=list)
+    priority: int = Field(default=50, ge=1, le=100)
+
+
+class TaskReassign(BaseModel):
+    provider: str
+    reason: str = Field(default="manual reassignment", max_length=300)
+
+
+class ReviewCreate(BaseModel):
+    task_id: str = Field(min_length=1, max_length=64)
+    reviewing_provider: str
+    severity: str
+    location: str = Field(min_length=1, max_length=300)
+    evidence: str = Field(min_length=1, max_length=2000)
+    remediation: str = Field(min_length=1, max_length=2000)
+
+
+class ReviewDecision(BaseModel):
+    status: str
+
+
+class MemoryCreate(BaseModel):
+    project_id: str = Field(default="default", min_length=1, max_length=64)
+    category: str = Field(min_length=1, max_length=64)
+    title: str = Field(min_length=1, max_length=200)
+    content: str = Field(min_length=1, max_length=8000)
+    source: str = Field(default="operator", max_length=64)
+
+
+class ApprovalCreate(BaseModel):
+    action: str = Field(min_length=1, max_length=80)
+    target: str = Field(min_length=1, max_length=200)
+    reason: str = Field(min_length=1, max_length=500)
+    requested_by: str = Field(default="operator", max_length=64)
+
+
+class ApprovalDecision(BaseModel):
+    decision: str
+
+
+class SettingsUpdate(BaseModel):
+    routing_mode: str | None = None
+    auto_failover: bool | None = None
+    quota_warning_pct: int | None = Field(default=None, ge=1, le=90)
+    quota_critical_pct: int | None = Field(default=None, ge=1, le=80)
+    max_workers_per_provider: int | None = Field(default=None, ge=1, le=4)
+    retry_limit: int | None = Field(default=None, ge=0, le=10)
+    cooldown_seconds: int | None = Field(default=None, ge=5, le=3600)
+    deadline_seconds: int | None = Field(default=None, ge=30, le=7200)
+    review_policy: str | None = None
+    paid_api_fallback: bool | None = None
+
+
+class ManualTransferRequest(BaseModel):
+    task_id: str = Field(min_length=1, max_length=64)
+    target_provider: str
+    reason: str = Field(default="manual failover transfer", max_length=300)
+
+
+class OutageReportRequest(BaseModel):
+    provider_id: str
+    state: str = Field(default="quota_exhausted")
+    reason: str = Field(min_length=1, max_length=500)
+    confidence: str = Field(default="user_reported")
+    source: str = Field(default="user_report")
+    reset_at: str | None = None
+    quota_remaining_pct: float | None = Field(default=None, ge=0, le=100)
+
+
+def create_app(database: Path, *, local_tools: Path | None = None) -> FastAPI:
+    coordinator = Coordinator(database, local_tools=local_tools)
+    failover = FailoverController(coordinator.store)
+    app = FastAPI(title="NEXUS", version="0.3.0")
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_LOCAL_ORIGINS,
+        allow_credentials=False,
+        allow_methods=["GET", "POST", "PUT"],
+        allow_headers=["Content-Type", "Last-Event-ID"],
+    )
 
     @app.get("/api/v1/status")
-    def status():
+    def status() -> dict[str, Any]:
+        settings = coordinator.store.get_settings()
+        providers = coordinator.store.list_providers()
+        tasks = coordinator.store.list_tasks()
+        approvals = coordinator.store.list_approvals(status="pending")
         return {
             "schema_version": 1,
             "service": "nexus",
-            "dispatch_ready": False,
-            "dispatch_reason": "isolation_unavailable",
+            "timestamp_utc": utc_now(),
+            "source": "live",
+            "dispatch_ready": coordinator.dispatch_ready,
+            "dispatch_reason": coordinator.dispatch_reason,
+            "paid_api_fallback": bool(settings.get("paid_api_fallback", False)),
+            "pause_all": bool(settings.get("pause_all", False)),
+            "emergency_stop": bool(settings.get("emergency_stop", False)),
+            "pending_approvals": len(approvals),
+            "task_counts": {
+                "total": len(tasks),
+                "done": sum(1 for t in tasks if t["status"] == "done"),
+                "running": sum(1 for t in tasks if t["status"] in {"leased", "running"}),
+                "queued": sum(1 for t in tasks if t["status"] in {"planned", "ready"}),
+                "blocked": sum(1 for t in tasks if t["status"] == "blocked"),
+            },
             "providers": [
-                {"id": name, "state": "unknown", "quota": "unknown", "billing": "unknown"}
-                for name in ("codex", "antigravity")
+                {
+                    "id": p["id"],
+                    "state": p["state"],
+                    "installed": p["installed"],
+                    "authentication": p["authentication"],
+                    "version": p["version"],
+                    "quota": p["quota"],
+                    "billing": p["billing"],
+                    "paused": p["paused"],
+                    "cooldown_until": p["cooldown_until"],
+                    "last_error": p["last_error"],
+                    "last_checked_at": p["last_checked_at"],
+                }
+                for p in providers
             ],
         }
 
+    @app.get("/api/v1/projects")
+    def list_projects() -> dict[str, Any]:
+        return {"schema_version": 1, "projects": coordinator.store.list_projects()}
+
+    @app.post("/api/v1/projects")
+    def create_project(body: ProjectCreate) -> dict[str, Any]:
+        try:
+            proj = coordinator.store.register_project(body.id, body.name, body.repo_path, body.default_branch)
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        coordinator.store.add_event("project.registered", f"Registered project {proj['id']}", project_id=proj["id"])
+        coordinator.store.audit("operator", "project.register", proj["id"], proj["repo_path"])
+        return proj
+
+    @app.post("/api/v1/plans/submit")
+    def submit_plan(body: MasterPromptRequest) -> dict[str, Any]:
+        try:
+            tasks = coordinator.submit_master_prompt(body.project_id, body.prompt)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "schema_version": 1,
+            "dispatch_ready": coordinator.dispatch_ready,
+            "dispatch_reason": coordinator.dispatch_reason,
+            "tasks": tasks,
+        }
+
     @app.get("/api/v1/tasks")
-    def tasks():
-        return {"schema_version": 1, "tasks": store.list_tasks()}
+    def tasks(project_id: str | None = Query(default=None)) -> dict[str, Any]:
+        return {"schema_version": 1, "tasks": coordinator.store.list_tasks(project_id=project_id)}
+
+    @app.post("/api/v1/tasks")
+    def create_task(body: TaskCreate) -> dict[str, Any]:
+        if body.provider not in VALID_PROVIDERS:
+            raise HTTPException(status_code=400, detail="invalid provider")
+        try:
+            clean_paths = [normalized_path(p) for p in body.allowed_paths]
+            clean_excl = [normalized_path(p) for p in body.excluded_paths]
+            task = coordinator.store.add_task(
+                body.id,
+                body.provider,
+                body.objective,
+                body.dependencies,
+                project_id=body.project_id,
+                priority=body.priority,
+                allowed_paths=clean_paths,
+                excluded_paths=clean_excl,
+                routing_reason="created via api",
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        coordinator.store.add_event("task.created", f"Created task {task['id']}", project_id=task["project_id"], task_id=task["id"], provider=task["provider"])
+        return task
+
+    @app.post("/api/v1/tasks/{task_id}/cancel")
+    def cancel_task(task_id: str) -> dict[str, Any]:
+        try:
+            task = coordinator.store.update_task(task_id, status="cancelled", lease_id=None, lease_expires_at=None)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="task not found") from exc
+        coordinator.store.add_event("task.cancelled", f"Cancelled task {task_id}", severity="warning", project_id=task["project_id"], task_id=task_id, provider=task["provider"])
+        coordinator.store.audit("operator", "task.cancel", task_id, "cancelled via API")
+        return task
+
+    @app.post("/api/v1/tasks/{task_id}/reassign")
+    def reassign_task(task_id: str, body: TaskReassign) -> dict[str, Any]:
+        if body.provider not in VALID_PROVIDERS:
+            raise HTTPException(status_code=400, detail="invalid provider")
+        try:
+            task = coordinator.store.update_task(task_id, provider=body.provider, routing_reason=body.reason)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="task not found") from exc
+        coordinator.store.add_event("task.reassigned", f"Reassigned {task_id} -> {body.provider}: {body.reason}", project_id=task["project_id"], task_id=task_id, provider=body.provider)
+        coordinator.store.audit("operator", "task.reassign", task_id, f"{body.provider}: {body.reason}")
+        return task
+
+    @app.get("/api/v1/providers")
+    def list_providers(refresh: bool = Query(default=False)) -> dict[str, Any]:
+        providers = coordinator.refresh_providers() if refresh else coordinator.store.list_providers()
+        return {"schema_version": 1, "providers": providers}
+
+    @app.post("/api/v1/providers/{provider_id}/pause")
+    def pause_provider(provider_id: str) -> dict[str, Any]:
+        if provider_id not in VALID_PROVIDERS:
+            raise HTTPException(status_code=404, detail="unknown provider")
+        p = coordinator.store.update_provider(provider_id, paused=True)
+        coordinator.store.add_event("provider.paused", f"Paused provider {provider_id}", severity="warning", provider=provider_id)
+        coordinator.store.audit("operator", "provider.pause", provider_id, "paused")
+        return p
+
+    @app.post("/api/v1/providers/{provider_id}/resume")
+    def resume_provider(provider_id: str) -> dict[str, Any]:
+        if provider_id not in VALID_PROVIDERS:
+            raise HTTPException(status_code=404, detail="unknown provider")
+        p = coordinator.store.update_provider(provider_id, paused=False, cooldown_until=None)
+        coordinator.store.add_event("provider.resumed", f"Resumed provider {provider_id}", provider=provider_id)
+        coordinator.store.audit("operator", "provider.resume", provider_id, "resumed")
+        return p
+
+    @app.get("/api/v1/events")
+    def get_events(
+        after_id: int = Query(default=0, ge=0),
+        limit: int = Query(default=100, ge=1, le=500),
+        provider: str | None = Query(default=None),
+        project_id: str | None = Query(default=None),
+        task_id: str | None = Query(default=None),
+        severity: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        events = coordinator.store.list_events(
+            after_id=after_id, limit=limit, provider=provider, project_id=project_id, task_id=task_id, severity=severity
+        )
+        return {"schema_version": 1, "events": events}
+
+    @app.get("/api/v1/events/stream")
+    async def stream_events(
+        request: Request,
+        after_id: int = Query(default=0, ge=0),
+        last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
+    ) -> StreamingResponse:
+        cursor = int(last_event_id) if last_event_id and last_event_id.isdigit() else after_id
+
+        async def generator():
+            nonlocal cursor
+            # Send initial heartbeat so browser EventSource transitions to OPEN immediately.
+            yield ": nexus-sse-connected\n\n"
+            for _ in range(120):
+                if await request.is_disconnected():
+                    break
+                items = coordinator.store.list_events(after_id=cursor, limit=50)
+                for ev in items:
+                    cursor = int(ev["id"])
+                    yield f"id: {cursor}\nevent: nexus\ndata: {json.dumps(ev)}\n\n"
+                await asyncio.sleep(1.0)
+
+        return StreamingResponse(generator(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
+
+    @app.get("/api/v1/git/status")
+    def git_status(project_id: str | None = Query(default=None), diff_base: str | None = Query(default=None)) -> dict[str, Any]:
+        if project_id:
+            proj = coordinator.store.get_project(project_id)
+            if not proj:
+                raise HTTPException(status_code=404, detail="project not found")
+            repo_path = Path(proj["repo_path"])
+        else:
+            repo_path = Path(__file__).resolve().parents[1]
+        return {"schema_version": 1, **inspect_repository(repo_path, diff_base=diff_base)}
+
+    @app.get("/api/v1/reviews")
+    def list_reviews(task_id: str | None = Query(default=None), severity: str | None = Query(default=None)) -> dict[str, Any]:
+        return {"schema_version": 1, "reviews": coordinator.store.list_reviews(task_id=task_id, severity=severity)}
+
+    @app.post("/api/v1/reviews")
+    def create_review(body: ReviewCreate) -> dict[str, Any]:
+        try:
+            rev = coordinator.store.add_review(
+                body.task_id, body.reviewing_provider, body.severity, body.location, body.evidence, body.remediation
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        coordinator.store.add_event("review.created", f"Review finding ({body.severity}) on {body.task_id}", severity="warning" if body.severity in {"high", "critical"} else "info", task_id=body.task_id, provider=body.reviewing_provider)
+        return rev
+
+    @app.post("/api/v1/reviews/{review_id}/decide")
+    def decide_review(review_id: str, body: ReviewDecision) -> dict[str, Any]:
+        try:
+            rev = coordinator.store.decide_review(review_id, body.status)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="review not found") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        coordinator.store.audit("operator", "review.decide", review_id, body.status)
+        return rev
+
+    @app.get("/api/v1/memory")
+    def list_memory(project_id: str | None = Query(default=None), q: str | None = Query(default=None)) -> dict[str, Any]:
+        return {"schema_version": 1, "items": coordinator.store.list_memory(project_id=project_id, query=q)}
+
+    @app.post("/api/v1/memory")
+    def create_memory(body: MemoryCreate) -> dict[str, Any]:
+        item = coordinator.store.add_memory(body.project_id, body.category, body.title, body.content, body.source)
+        coordinator.store.add_event("memory.recorded", f"Recorded memory: {item['title']}", project_id=body.project_id)
+        return item
+
+    @app.get("/api/v1/approvals")
+    def list_approvals(status_filter: str | None = Query(default=None, alias="status")) -> dict[str, Any]:
+        return {"schema_version": 1, "approvals": coordinator.store.list_approvals(status=status_filter)}
+
+    @app.post("/api/v1/approvals")
+    def create_approval(body: ApprovalCreate) -> dict[str, Any]:
+        apr = coordinator.store.add_approval(body.action, body.target, body.reason, body.requested_by)
+        coordinator.store.add_event("approval.requested", f"Approval requested: {body.action} on {body.target}", severity="warning")
+        return apr
+
+    @app.post("/api/v1/approvals/{approval_id}/decide")
+    def decide_approval(approval_id: str, body: ApprovalDecision) -> dict[str, Any]:
+        try:
+            apr = coordinator.store.decide_approval(approval_id, body.decision)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="approval not found") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        coordinator.store.audit("operator", "approval.decide", approval_id, body.decision)
+        return apr
+
+    @app.get("/api/v1/settings")
+    def get_settings() -> dict[str, Any]:
+        return {"schema_version": 1, "settings": coordinator.store.get_settings(), "routing_modes": sorted(ROUTING_MODES)}
+
+    @app.put("/api/v1/settings")
+    def put_settings(body: SettingsUpdate) -> dict[str, Any]:
+        updates = {k: v for k, v in body.model_dump().items() if v is not None}
+        if "routing_mode" in updates and updates["routing_mode"] not in ROUTING_MODES:
+            raise HTTPException(status_code=400, detail="invalid routing_mode")
+        if updates.get("paid_api_fallback") is True:
+            # Paid API fallback requires an explicit approval request — never silently enabled!
+            apr = coordinator.store.add_approval("enable_paid_api_fallback", "settings", "Paid API fallback requested", "operator")
+            coordinator.store.audit("operator", "settings.paid_api_blocked", "paid_api_fallback", f"approval {apr['id']} created")
+            raise HTTPException(
+                status_code=403,
+                detail=f"Paid API fallback is disabled by default; approval {apr['id']} required.",
+            )
+        new_settings = coordinator.store.update_settings(updates)
+        coordinator.store.audit("operator", "settings.update", "settings", json.dumps(updates))
+        return {"schema_version": 1, "settings": new_settings}
+
+    @app.post("/api/v1/control/pause")
+    def pause_all() -> dict[str, Any]:
+        s = coordinator.store.update_settings({"pause_all": True})
+        coordinator.store.add_event("control.pause", "Execution paused by operator", severity="warning")
+        coordinator.store.audit("operator", "control.pause", "global", "paused")
+        return {"schema_version": 1, "dispatch_ready": coordinator.dispatch_ready, "dispatch_reason": coordinator.dispatch_reason, "settings": s}
+
+    @app.post("/api/v1/control/resume")
+    def resume_all() -> dict[str, Any]:
+        s = coordinator.store.update_settings({"pause_all": False, "emergency_stop": False})
+        coordinator.store.add_event("control.resume", "Execution resumed by operator (subject to isolation gate)")
+        coordinator.store.audit("operator", "control.resume", "global", "resumed")
+        return {"schema_version": 1, "dispatch_ready": coordinator.dispatch_ready, "dispatch_reason": coordinator.dispatch_reason, "settings": s}
+
+    @app.post("/api/v1/control/emergency-stop")
+    def emergency_stop() -> dict[str, Any]:
+        s = coordinator.store.update_settings({"emergency_stop": True, "pause_all": True})
+        coordinator.store.add_event("control.emergency_stop", "EMERGENCY STOP triggered by operator", severity="critical")
+        coordinator.store.audit("operator", "control.emergency_stop", "global", "stopped")
+        return {"schema_version": 1, "dispatch_ready": False, "dispatch_reason": "emergency_stop_active", "settings": s}
+
+    @app.get("/api/v1/analytics")
+    def analytics() -> dict[str, Any]:
+        return {"schema_version": 1, **coordinator.analytics()}
+
+    @app.get("/api/v1/audit")
+    def audit(limit: int = Query(default=100, ge=1, le=500)) -> dict[str, Any]:
+        return {"schema_version": 1, "entries": coordinator.store.list_audit(limit=limit)}
+
+    @app.get("/api/v1/isolation/status")
+    def isolation_status(run_probe: bool = Query(default=False)) -> dict[str, Any]:
+        if not run_probe:
+            return {
+                "schema_version": 1,
+                "dispatch_ready": coordinator.dispatch_ready,
+                "dispatch_reason": coordinator.dispatch_reason,
+                "provider_auth_inside_container": "unverified",
+                "note": "Pass ?run_probe=true to execute the disposable non-admin Windows AppContainer self-test.",
+            }
+        return {"schema_version": 1, **verify_appcontainer_boundary(check_outbound=False)}
+
+    @app.get("/api/v1/failover/overview")
+    def failover_overview() -> dict[str, Any]:
+        settings = coordinator.store.get_settings()
+        events = [
+            e for e in coordinator.store.list_events(limit=200)
+            if e["event_type"].startswith(("provider.", "handoff.", "role.", "task.failover"))
+        ]
+        return {
+            "schema_version": 1,
+            "auto_failover": bool(settings.get("auto_failover", True)),
+            "routing_mode": settings.get("routing_mode", "autonomous"),
+            "quota_warning_pct": settings.get("quota_warning_pct", 20),
+            "quota_critical_pct": settings.get("quota_critical_pct", 10),
+            "cooldown_seconds": settings.get("cooldown_seconds", 60),
+            "retry_limit": settings.get("retry_limit", 2),
+            "providers": coordinator.store.list_providers(),
+            "roles": coordinator.store.list_roles(),
+            "handoffs": coordinator.store.list_handoffs(),
+            "checkpoints": coordinator.store.list_checkpoints(),
+            "events": list(reversed(events[-50:])),
+        }
+
+    @app.post("/api/v1/failover/transfer")
+    def failover_transfer(body: ManualTransferRequest) -> dict[str, Any]:
+        if body.target_provider not in VALID_PROVIDERS:
+            raise HTTPException(status_code=400, detail="invalid target_provider")
+        try:
+            return failover.transfer_task(body.task_id, body.target_provider, reason=body.reason, force_manual=True)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="task not found") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/v1/failover/report-outage")
+    def report_outage(body: OutageReportRequest) -> dict[str, Any]:
+        if body.provider_id not in VALID_PROVIDERS:
+            raise HTTPException(status_code=400, detail="invalid provider_id")
+        try:
+            return failover.record_outage(
+                body.provider_id,
+                state=body.state,
+                reason=body.reason,
+                confidence=body.confidence,
+                source=body.source,
+                reset_at=body.reset_at,
+                quota_remaining_pct=body.quota_remaining_pct,
+                reconcile_tasks=True,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/v1/failover/recover/{provider_id}")
+    def recover_provider(provider_id: str, force: bool = Query(default=False)) -> dict[str, Any]:
+        if provider_id not in VALID_PROVIDERS:
+            raise HTTPException(status_code=404, detail="unknown provider")
+        info = coordinator.codex_adapter.health() if provider_id == "codex" else coordinator.antigravity_adapter.health()
+        healthy = bool(info.get("installed")) and info.get("authentication") == "signed_in"
+        return failover.attempt_recovery(provider_id, healthy=healthy, force=force)
+
+    @app.get("/api/v1/handoffs")
+    def list_handoffs(task_id: str | None = Query(default=None)) -> dict[str, Any]:
+        return {"schema_version": 1, "handoffs": coordinator.store.list_handoffs(task_id=task_id)}
+
+    @app.get("/api/v1/handoffs/{handoff_id}")
+    def get_handoff(handoff_id: str) -> dict[str, Any]:
+        h = coordinator.store.get_handoff(handoff_id)
+        if not h:
+            raise HTTPException(status_code=404, detail="handoff not found")
+        return h
+
+    @app.get("/api/v1/checkpoints")
+    def list_checkpoints(task_id: str | None = Query(default=None)) -> dict[str, Any]:
+        return {"schema_version": 1, "checkpoints": coordinator.store.list_checkpoints(task_id=task_id)}
+
+    @app.get("/api/v1/roles")
+    def list_roles() -> dict[str, Any]:
+        return {"schema_version": 1, "roles": coordinator.store.list_roles()}
 
     return app

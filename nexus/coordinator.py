@@ -1,0 +1,323 @@
+"""NEXUS coordinator service: DAG scheduling, failover, leases, reviews, and safety gates."""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import secrets
+from typing import Any
+
+from .adapters import AntigravityAdapter, CodexAdapter, SimulatedAdapter
+from .planning import Task as PlanTask, ready_candidates, scopes_overlap
+from .router import compute_backoff_seconds, decompose_master_prompt, next_cooldown_iso, select_provider
+from .store import Store, utc_now
+
+
+class Coordinator:
+    """Sole coordinator authority over SQLite WAL ledger, leases, routing, and fail-closed gates."""
+
+    def __init__(
+        self,
+        database: Path,
+        *,
+        local_tools: Path | None = None,
+        simulated_adapters: dict[str, SimulatedAdapter] | None = None,
+        isolation_verified_for_auth: bool = False,
+    ):
+        self.store = Store(database)
+        self.local_tools = local_tools
+        self.isolation_verified_for_auth = isolation_verified_for_auth
+        self.simulated_adapters = simulated_adapters or {}
+        self.codex_adapter = CodexAdapter()
+        self.antigravity_adapter = AntigravityAdapter(local_tools=local_tools)
+
+    @property
+    def dispatch_ready(self) -> bool:
+        settings = self.store.get_settings()
+        if settings.get("emergency_stop") or settings.get("pause_all"):
+            return False
+        # Production dispatch fails closed unless real per-container auth & isolation are verified.
+        if not self.simulated_adapters and not self.isolation_verified_for_auth:
+            return False
+        return True
+
+    @property
+    def dispatch_reason(self) -> str:
+        settings = self.store.get_settings()
+        if settings.get("emergency_stop"):
+            return "emergency_stop_active"
+        if settings.get("pause_all"):
+            return "paused_by_operator"
+        if not self.simulated_adapters and not self.isolation_verified_for_auth:
+            return "isolation_unavailable"
+        return "ready"
+
+    def refresh_providers(self) -> list[dict[str, Any]]:
+        """Run redacted CLI discovery without calling models or exposing credentials."""
+        now = utc_now()
+        out = []
+        for pid, adapter in (("codex", self.codex_adapter), ("antigravity", self.antigravity_adapter)):
+            if pid in self.simulated_adapters:
+                info = self.simulated_adapters[pid].health()
+                out.append(
+                    self.store.update_provider(
+                        pid,
+                        state=info["state"],
+                        installed=True,
+                        authentication=info["authentication"],
+                        version=info["version"],
+                        quota=info["quota"],
+                        billing=info["billing"],
+                        last_checked_at=now,
+                    )
+                )
+                continue
+            info = adapter.health()
+            auth = info.get("authentication", "unknown")
+            state = "unknown"
+            if not info.get("installed"):
+                state = "offline"
+            elif auth == "signed_out":
+                state = "auth_required"
+            elif auth == "signed_in":
+                state = "available"
+            out.append(
+                self.store.update_provider(
+                    pid,
+                    state=state,
+                    installed=bool(info.get("installed")),
+                    authentication=auth,
+                    version=info.get("version", "unknown"),
+                    quota=info.get("quota", "unknown"),
+                    billing=info.get("billing", "unknown"),
+                    last_checked_at=now,
+                )
+            )
+        return out
+
+    def submit_master_prompt(self, project_id: str, prompt: str) -> list[dict[str, Any]]:
+        """Deterministically decompose a master prompt into a validated DAG and persist it."""
+        planned = decompose_master_prompt(project_id, prompt)
+        created: list[dict[str, Any]] = []
+        for spec in planned:
+            # Make IDs unique if similar prompt submitted twice.
+            tid = spec["id"]
+            if self.store.get_task(tid) is not None:
+                suffix = secrets.token_hex(2)
+                old_id = tid
+                tid = f"{tid}-{suffix}"
+                for later in planned:
+                    later["dependencies"] = [tid if d == old_id else d for d in later["dependencies"]]
+            task = self.store.add_task(
+                tid,
+                spec["provider"],
+                spec["objective"],
+                spec["dependencies"],
+                project_id=spec["project_id"],
+                priority=spec["priority"],
+                allowed_paths=spec["allowed_paths"],
+                routing_reason=spec["routing_reason"],
+            )
+            created.append(task)
+            self.store.add_event(
+                "task.planned",
+                f"Planned task {tid} -> {spec['provider']}: {spec['routing_reason']}",
+                project_id=project_id,
+                task_id=tid,
+                provider=spec["provider"],
+            )
+        self.store.audit("operator", "plan.submit", project_id, f"Created {len(created)} tasks from master prompt.")
+        return created
+
+    def run_simulated_step(self, *, lease_seconds: int = 60) -> list[dict[str, Any]]:
+        """Deterministic scheduling + failover step for CI/tests using explicitly labeled simulated adapters."""
+        if not self.simulated_adapters:
+            raise RuntimeError("run_simulated_step requires simulated_adapters; real dispatch fails closed")
+        if not self.dispatch_ready:
+            return []
+
+        self.store.recover_expired_leases()
+        settings = self.store.get_settings()
+        providers = self.store.list_providers()
+        now = utc_now()
+        available_ids = {
+            p["id"]
+            for p in providers
+            if not p["paused"]
+            and p["state"] not in {"quota_exhausted", "auth_required", "permission_blocked", "offline"}
+            and (not p.get("cooldown_until") or p["cooldown_until"] <= now)
+        }
+        all_tasks = self.store.list_tasks()
+        outcomes: list[dict[str, Any]] = []
+
+        # Proactive quota-aware failover for planned tasks whose provider is already unavailable.
+        for t in list(all_tasks):
+            if t["status"] != "planned" or t["provider"] in available_ids:
+                continue
+            p_state = next((p["state"] for p in providers if p["id"] == t["provider"]), "unknown")
+            alt = select_provider(t["objective"], providers, mode=str(settings["routing_mode"]), now_iso=now)
+            if alt and alt.provider != t["provider"]:
+                self.store.update_task(
+                    t["id"],
+                    provider=alt.provider,
+                    failover_count=int(t["failover_count"]) + 1,
+                    routing_reason=f"failover from {t['provider']} ({p_state}): {alt.reason}",
+                )
+                self.store.add_event(
+                    "task.failover",
+                    f"[SIMULATED] {t['id']} failed over {t['provider']} -> {alt.provider} ({p_state})",
+                    severity="warning",
+                    project_id=t["project_id"],
+                    task_id=t["id"],
+                    provider=alt.provider,
+                    metadata={"simulated": True, "error_class": p_state},
+                )
+                outcomes.append({"task_id": t["id"], "provider": alt.provider, "status": "requeued_failover", "error_class": p_state})
+            else:
+                self.store.update_task(t["id"], status="blocked", routing_reason=f"blocked: {t['provider']} {p_state}; no eligible failover provider")
+                self.store.add_event(
+                    "task.blocked",
+                    f"[SIMULATED] {t['id']} blocked: no healthy provider ({p_state})",
+                    severity="error",
+                    project_id=t["project_id"],
+                    task_id=t["id"],
+                    provider=t["provider"],
+                    metadata={"simulated": True, "error_class": p_state},
+                )
+                outcomes.append({"task_id": t["id"], "provider": t["provider"], "status": "blocked", "error_class": p_state})
+
+        if any(o["status"] == "requeued_failover" for o in outcomes):
+            return outcomes
+
+        all_tasks = self.store.list_tasks()
+        plan_tasks = [
+            PlanTask(
+                id=t["id"],
+                project_id=t["project_id"],
+                provider=t["provider"],
+                dependencies=tuple(t["dependencies"]),
+                allowed_paths=tuple(t["allowed_paths"] or ["."]),
+                status=t["status"],
+            )
+            for t in all_tasks
+        ]
+        ready_ids = ready_candidates(plan_tasks, available_ids)
+        for tid in ready_ids:
+            task = self.store.get_task(tid)
+            if not task:
+                continue
+            provider_id = task["provider"]
+            lease_id = f"lease-{secrets.token_hex(6)}"
+            expires_at = (datetime.now(timezone.utc) + timedelta(seconds=lease_seconds)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+            if not self.store.acquire_lease(tid, provider_id, lease_id, expires_at):
+                continue
+
+            adapter = self.simulated_adapters[provider_id]
+            result = adapter.execute_simulated(tid, task["objective"])
+            p_row = self.store.get_provider(provider_id)
+            if result.status == "completed":
+                self.store.release_or_finish_lease(
+                    tid, lease_id, new_status="done", verification_status="pass", duration_ms=result.duration_ms
+                )
+                self.store.update_provider(
+                    provider_id,
+                    observed_runs=p_row["observed_runs"] + 1,
+                    observed_duration_ms=p_row["observed_duration_ms"] + result.duration_ms,
+                )
+                self.store.add_event(
+                    "task.completed",
+                    f"[SIMULATED] {tid} completed by {provider_id}",
+                    project_id=task["project_id"],
+                    task_id=tid,
+                    provider=provider_id,
+                    metadata={"simulated": True},
+                )
+                outcomes.append({"task_id": tid, "provider": provider_id, "status": "done", "simulated": True})
+            else:
+                err = result.error_class or "runtime_error"
+                new_retries = int(task["retries"]) + 1
+                self.store.update_provider(
+                    provider_id,
+                    state=err if err in {"quota_exhausted", "rate_limited", "auth_required", "permission_blocked"} else p_row["state"],
+                    cooldown_until=next_cooldown_iso(compute_backoff_seconds(new_retries, int(settings["cooldown_seconds"]))),
+                    last_error=err,
+                    observed_runs=p_row["observed_runs"] + 1,
+                    observed_failures=p_row["observed_failures"] + 1,
+                )
+                # Quota-aware failover: transfer eligible task to healthy peer if available!
+                updated_providers = self.store.list_providers()
+                alt = select_provider(
+                    task["objective"],
+                    updated_providers,
+                    mode=str(settings["routing_mode"]),
+                    now_iso=utc_now(),
+                )
+                if alt and alt.provider != provider_id and new_retries <= int(task["max_retries"]):
+                    self.store.release_or_finish_lease(tid, lease_id, new_status="planned")
+                    self.store.update_task(
+                        tid,
+                        provider=alt.provider,
+                        retries=new_retries,
+                        failover_count=int(task["failover_count"]) + 1,
+                        routing_reason=f"failover from {provider_id} ({err}): {alt.reason}",
+                    )
+                    self.store.add_event(
+                        "task.failover",
+                        f"[SIMULATED] {tid} failed over {provider_id} -> {alt.provider} ({err})",
+                        severity="warning",
+                        project_id=task["project_id"],
+                        task_id=tid,
+                        provider=alt.provider,
+                        metadata={"simulated": True, "error_class": err},
+                    )
+                    outcomes.append({"task_id": tid, "provider": alt.provider, "status": "requeued_failover", "error_class": err})
+                else:
+                    self.store.release_or_finish_lease(tid, lease_id, new_status="blocked", verification_status="fail")
+                    self.store.update_task(tid, retries=new_retries, routing_reason=f"blocked: {err}; no eligible failover provider")
+                    self.store.add_event(
+                        "task.blocked",
+                        f"[SIMULATED] {tid} blocked after {provider_id} error ({err})",
+                        severity="error",
+                        project_id=task["project_id"],
+                        task_id=tid,
+                        provider=provider_id,
+                        metadata={"simulated": True, "error_class": err},
+                    )
+                    outcomes.append({"task_id": tid, "provider": provider_id, "status": "blocked", "error_class": err})
+        return outcomes
+
+    def analytics(self) -> dict[str, Any]:
+        """Only measured DB metrics; unknown quotas remain 'unknown'."""
+        tasks = self.store.list_tasks()
+        providers = self.store.list_providers()
+        by_provider = {"codex": 0, "antigravity": 0}
+        by_status: dict[str, int] = {}
+        total_duration_ms = 0
+        total_retries = 0
+        total_failovers = 0
+        for t in tasks:
+            by_provider[t["provider"]] = by_provider.get(t["provider"], 0) + 1
+            by_status[t["status"]] = by_status.get(t["status"], 0) + 1
+            total_duration_ms += int(t.get("duration_ms") or 0)
+            total_retries += int(t.get("retries") or 0)
+            total_failovers += int(t.get("failover_count") or 0)
+        return {
+            "measured": True,
+            "total_tasks": len(tasks),
+            "by_provider": by_provider,
+            "by_status": by_status,
+            "total_duration_ms": total_duration_ms,
+            "total_retries": total_retries,
+            "total_failovers": total_failovers,
+            "providers": [
+                {
+                    "id": p["id"],
+                    "quota": p["quota"],
+                    "billing": p["billing"],
+                    "observed_runs": p["observed_runs"],
+                    "observed_failures": p["observed_failures"],
+                    "observed_duration_ms": p["observed_duration_ms"],
+                }
+                for p in providers
+            ],
+            "note": "Token counts are not equated with subscription credits; missing quota metrics remain unknown.",
+        }
