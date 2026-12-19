@@ -493,6 +493,7 @@ class Orchestrator:
         self._stats: dict[str, dict[str, float]] = {}
         self._telemetry_save = telemetry_save
         self._telemetry_lock = threading.Lock()
+        self._quarantine: dict[str, int] = {}
         self.fresh_topic = fresh_topic
         if telemetry_load is not None:
             try:  # persisted history survives restarts; a corrupt or missing table must never block startup
@@ -536,12 +537,22 @@ class Orchestrator:
         return {"thread": thread, "messages": self.store.list_messages(thread_id)}
 
     # --- messages ------------------------------------------------------------------------------------------------
+    def _finished_history(self, thread_id: str) -> list[dict[str, Any]]:
+        """Finished turns of the thread that are still relevant: with fresh-chat-per-topic on, everything before the most recent
+        turn that started a new topic is excluded, so an old topic can never come back through a later follow-up."""
+        done = [m for m in self.store.list_messages(thread_id) if m.get("status") in {"done", "failed"}]
+        if self.fresh_topic():
+            for i in range(len(done) - 1, -1, -1):
+                if (done[i].get("topic") or {}).get("fresh_context"):
+                    return done[i:]
+        return done
+
     def check_topic(self, thread_id: str, prompt: str, project_id: str | None = None) -> dict[str, Any]:
         """Would this prompt be a new topic for the thread? UIs call this before sending to open a fresh thread instead."""
         thread = self.store.get_thread(thread_id)
         if not thread:
             raise ApiError(404, "thread_not_found")
-        done = [m for m in self.store.list_messages(thread_id) if m.get("status") in {"done", "failed"}]
+        done = self._finished_history(thread_id)
         recent: list[str] = []
         for m in done[-3:]:
             recent.append(str(m.get("prompt") or ""))
@@ -595,6 +606,13 @@ class Orchestrator:
         if mode == AUTO_MODE:
             mode, routing = self._resolve_auto(str(prompt), configs, overrides, simulated=bool(simulate), primary=primary)
 
+        if not simulate:
+            with self._lock:
+                blocked = str(project_id) in self._quarantine
+            if blocked:
+                raise ApiError(409, "cleanup_pending", project_id=str(project_id),
+                               message="a cancelled worker is still shutting down in this project; retry in a few seconds")
+
         gate = self.gate()
         live = not simulate
         if live and not (gate.ready and self.live_runner is not None):
@@ -613,7 +631,7 @@ class Orchestrator:
             self._active[thread_id] = message["id"]
             self._cancel[message["id"]] = threading.Event()
             self._done[message["id"]] = threading.Event()
-        history = [m for m in self.store.list_messages(thread_id) if m.get("status") in {"done", "failed"}]
+        history = self._finished_history(thread_id)
         topic_info: dict[str, Any] | None = None
         if history and self.fresh_topic() and body.get("keep_context") is not True:
             topic = self.check_topic(thread_id, str(prompt), project_id if isinstance(project_id, str) else None)
@@ -702,7 +720,11 @@ class Orchestrator:
             message["status"] = "failed"
         finally:
             try:
-                self._join_cut(message["id"])  # cancelled workers must finish their ACL/process cleanup before the run is 'done'
+                unfinished = self._join_cut(message["id"])  # cancelled workers must finish their ACL/process cleanup before 'done'
+                if unfinished:
+                    message["cleanup"] = {"status": "incomplete", "pending_workers": len(unfinished)}
+                    self._quarantine_until_done(str(message.get("project_id") or ""), unfinished)
+                    self._emit(message, "cleanup_incomplete", pending_workers=len(unfinished), project_id=message.get("project_id"))
                 self.store.save_message(message)
                 self._emit(message, "message_done", status=message["status"], message=message)
             finally:
@@ -714,12 +736,34 @@ class Orchestrator:
                 if done:
                     done.set()
 
-    def _join_cut(self, message_id: str, timeout: float = 10.0) -> None:
+    JOIN_CUT_TIMEOUT_S = 10.0
+
+    def _join_cut(self, message_id: str, timeout: float | None = None) -> list[Any]:
+        """Wait for cancelled workers to finish their ACL/process cleanup. Returns the futures that did NOT finish in time."""
         from concurrent.futures import wait
         with self._lock:
             futures = self._cut_futures.pop(message_id, [])
-        if futures:
-            wait(futures, timeout=timeout)
+        if not futures:
+            return []
+        _done, pending = wait(futures, timeout=self.JOIN_CUT_TIMEOUT_S if timeout is None else timeout)
+        return list(pending)
+
+    def _quarantine_until_done(self, project_id: str, futures: list[Any]) -> None:
+        """A cancelled worker is still shutting down in this project: refuse new LIVE runs there until it has exited, instead of
+        pretending cleanup is complete. The quarantine lifts by itself when the last straggler finishes."""
+        with self._lock:
+            self._quarantine[project_id] = self._quarantine.get(project_id, 0) + len(futures)
+
+        def _release(_future: Any) -> None:
+            with self._lock:
+                left = self._quarantine.get(project_id, 0) - 1
+                if left > 0:
+                    self._quarantine[project_id] = left
+                else:
+                    self._quarantine.pop(project_id, None)
+
+        for future in futures:
+            future.add_done_callback(_release)
 
     def _resolve_auto(
         self, prompt: str, configs: dict[str, dict[str, Any]], overrides: Mapping[str, Any], *, simulated: bool, primary: str | None,

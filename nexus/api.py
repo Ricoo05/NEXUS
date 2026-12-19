@@ -16,13 +16,14 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from .council import ApiError
+from .council import MAX_PROMPT_CHARS, ApiError
 from .coordinator import Coordinator
 from .isolation import verify_appcontainer_boundary
 from .planning import normalized_path
 from .projects import ALL_PROJECTS_IDS, LEDGER_CATEGORIES, infer_origin, path_key, validate_root_path
 from .router import ROUTING_MODES, parse_provider_order
 from .store import VALID_PROVIDERS, utc_now
+from .localguard import LocalGuard
 from .worktrees import inspect_repository
 
 _LOCAL_ORIGINS = [
@@ -247,6 +248,7 @@ def create_app(
         allow_methods=["GET", "POST", "PUT", "OPTIONS"],
         allow_headers=["Content-Type", "Last-Event-ID"],
     )
+    app.add_middleware(LocalGuard)  # outermost: reject foreign Host / cross-site Origin / oversized bodies before routing
 
     @app.get("/health")
     def health() -> dict[str, Any]:
@@ -647,11 +649,18 @@ def create_app(
 
     @app.post("/api/threads/{thread_id}/topic-check")
     def topic_check(thread_id: str, body: dict[str, Any] = Body(...)):
-        prompt = body.get("prompt")
+        prompt, project_id = body.get("prompt"), body.get("project_id")
+        details: list[dict[str, str]] = []
         if not isinstance(prompt, str) or not prompt.strip():
-            return _api_error(ApiError(422, "invalid_request", details=[{"field": "prompt", "msg": "required, non-empty string"}]))
+            details.append({"field": "prompt", "msg": "required, non-empty string"})
+        elif len(prompt) > MAX_PROMPT_CHARS:
+            details.append({"field": "prompt", "msg": f"at most {MAX_PROMPT_CHARS} characters"})
+        if project_id is not None and (not isinstance(project_id, str) or len(project_id) > 200):
+            details.append({"field": "project_id", "msg": "must be a string of at most 200 characters"})
+        if details:
+            return _api_error(ApiError(422, "invalid_request", details=details))
         try:
-            return coordinator.orchestrator.check_topic(thread_id, prompt, body.get("project_id") if isinstance(body.get("project_id"), str) else None)
+            return coordinator.orchestrator.check_topic(thread_id, prompt, project_id)
         except ApiError as exc:
             return _api_error(exc)
 
