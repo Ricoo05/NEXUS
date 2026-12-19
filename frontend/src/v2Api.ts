@@ -283,6 +283,7 @@ export function expandContractMessage(raw: Record<string, unknown>): ThreadMessa
     synthesisBasis: synth && Array.isArray(synth.basis) ? synth.basis.map(String) : undefined,
     routing,
     consensus,
+    hedged: Boolean(synth?.hedged),
     synthesizer: synth && typeof synth.synthesizer === 'string' ? synth.synthesizer : null,
     skippedSynthesis: synth && typeof synth.skipped_synthesis === 'string' ? synth.skipped_synthesis : null,
     degradedSynthesis: synth && typeof synth.degraded === 'string' ? synth.degraded : null,
@@ -564,7 +565,7 @@ export async function sendThreadPrompt(
 }
 
 /** Consume CONTRACT.md §4 SSE events cleanly via fetch stream (supports AbortSignal & exact event names). */
-async function consumeContractSse(
+export async function consumeContractSse(
   streamUrl: string,
   initial: ThreadMessage,
   callbacks: StreamCallbacks,
@@ -655,6 +656,31 @@ async function consumeContractSse(
           callbacks.onAssistantUpdate(current);
         }
         break;
+      case 'provisional_answer': {
+        if (!current.synthesisStarted) {
+          current = {
+            ...current,
+            content: String(data.text ?? ''),
+            provisional: true,
+            provisionalProvider: typeof data.provider === 'string' ? data.provider : undefined,
+            synthesisBasis: Array.isArray(data.basis) ? data.basis.map(String) : current.synthesisBasis,
+          };
+          callbacks.onAssistantUpdate(current);
+        }
+        break;
+      }
+      case 'hedge_started': {
+        current = {
+          ...current,
+          hedge: {
+            from: String(data.from ?? ''),
+            to: String(data.to ?? ''),
+            afterMs: Number(data.after_ms ?? 0),
+          },
+        };
+        callbacks.onAssistantUpdate(current);
+        break;
+      }
       case 'failover_triggered':
         current = {
           ...current,
@@ -675,16 +701,30 @@ async function consumeContractSse(
         current = { ...current, synthesisStarted: true };
         callbacks.onAssistantUpdate(current);
         break;
-      case 'synthesis_delta':
-        current = { ...current, synthesisStarted: true, content: current.content + String(data.text ?? '') };
-        callbacks.onAssistantUpdate(current);
-        break;
-      case 'synthesis_done': {
-        const consensus = parseConsensus(data.consensus);
+      case 'synthesis_delta': {
+        const baseContent = current.provisional ? '' : current.content;
         current = {
           ...current,
           synthesisStarted: true,
-          content: typeof data.text === 'string' && data.text ? data.text : current.content,
+          provisional: false,
+          provisionalProvider: undefined,
+          content: baseContent + String(data.text ?? ''),
+        };
+        callbacks.onAssistantUpdate(current);
+        break;
+      }
+      case 'synthesis_done': {
+        const consensus = parseConsensus(data.consensus);
+        const finalText = typeof data.text === 'string' && data.text
+          ? data.text
+          : (current.provisional ? '' : current.content);
+        current = {
+          ...current,
+          synthesisStarted: true,
+          provisional: false,
+          provisionalProvider: undefined,
+          hedged: typeof data.hedged === 'boolean' ? data.hedged : current.hedged,
+          content: finalText,
           synthesisBasis: Array.isArray(data.basis) ? data.basis.map(String) : current.synthesisBasis,
           consensus: consensus ?? current.consensus,
           synthesizer: typeof data.synthesizer === 'string' ? data.synthesizer : current.synthesizer,
@@ -721,7 +761,9 @@ async function consumeContractSse(
         current = {
           ...current,
           errorText: errMsg,
-          content: current.content || errMsg,
+          provisional: false,
+          provisionalProvider: undefined,
+          content: (current.provisional ? '' : current.content) || errMsg,
           contributions: current.contributions?.map((c) => (c.status === 'thinking' ? { ...c, status: 'skipped' } : c)),
         };
         callbacks.onAssistantUpdate(current);
@@ -732,7 +774,7 @@ async function consumeContractSse(
           const expanded = expandContractMessage(data.message as Record<string, unknown>);
           const asst = expanded.find((m) => m.role === 'assistant');
           if (asst) {
-            const preservedContent = asst.content || current.errorText || current.content;
+            const preservedContent = asst.content || current.errorText || (current.provisional ? '' : current.content);
             const mergedContribs = (asst.contributions && asst.contributions.length > 0)
               ? asst.contributions
               : (current.contributions?.map((c) => (c.status === 'thinking' ? { ...c, status: 'skipped' as const } : c)) ?? []);
@@ -740,6 +782,10 @@ async function consumeContractSse(
               ...asst,
               content: preservedContent,
               errorText: current.errorText,
+              hedge: current.hedge,
+              hedged: asst.hedged || current.hedged,
+              provisional: false,
+              provisionalProvider: undefined,
               contributions: mergedContribs,
               streaming: false,
             };
@@ -749,6 +795,9 @@ async function consumeContractSse(
         }
         current = {
           ...current,
+          provisional: false,
+          provisionalProvider: undefined,
+          content: current.provisional ? '' : current.content,
           streaming: false,
           contributions: current.contributions?.map((c) => (c.status === 'thinking' ? { ...c, status: 'skipped' } : c)),
         };
@@ -779,8 +828,10 @@ async function consumeContractSse(
     if (err instanceof DOMException && err.name === 'AbortError') {
       const cancelled: ThreadMessage = {
         ...current,
+        provisional: false,
+        provisionalProvider: undefined,
         streaming: false,
-        content: current.content || '_Cancelled._',
+        content: (current.provisional ? '' : current.content) || '_Cancelled._',
         contributions: current.contributions?.map((c) => (c.status === 'thinking' ? { ...c, status: 'skipped' } : c)),
       };
       callbacks.onAssistantUpdate(cancelled);
@@ -791,6 +842,9 @@ async function consumeContractSse(
 
   const finalMsg: ThreadMessage = {
     ...current,
+    provisional: false,
+    provisionalProvider: undefined,
+    content: current.provisional ? '' : current.content,
     streaming: false,
     contributions: current.contributions?.map((c) => (c.status === 'thinking' ? { ...c, status: 'skipped' } : c)),
   };

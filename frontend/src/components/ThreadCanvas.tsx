@@ -7,7 +7,11 @@ import type { FileDiffCard, ModelOption, ProviderContribution, ThreadMessage } f
 import { MarkdownView } from './MarkdownView';
 
 function isStragglerCut(c: ProviderContribution): boolean {
-  return c.status === 'skipped' || c.errorCode === 'straggler_cut';
+  return c.status === 'skipped' || c.errorCode === 'straggler_cut' || c.errorCode === 'hedge_lost';
+}
+
+function formatHedgeSeconds(afterMs: number): string {
+  return `${(Math.max(0, afterMs) / 1000).toFixed(1).replace(/\.0$/, '')}s`;
 }
 
 function displayProviderName(id: string): string {
@@ -253,7 +257,7 @@ export function ThreadCanvas({ messages, catalog, activeProjectName, onUseStarte
           return (
             <div key={msg.id} className="min-w-0">
               {/* Quiet Live Progress, Cut, & Error Pills */}
-              {(thinking.length > 0 || (msg.streaming && (errored.length > 0 || cutMembers.length > 0))) && (
+              {(thinking.length > 0 || cutMembers.length > 0 || (msg.streaming && errored.length > 0) || Boolean(msg.hedge)) && (
                 <div className="mb-3 space-y-1.5">
                   <div className="flex flex-wrap items-center gap-2">
                     {thinking.map((c) => (
@@ -269,7 +273,12 @@ export function ThreadCanvas({ messages, catalog, activeProjectName, onUseStarte
                         </span>
                       </span>
                     ))}
-                    {msg.streaming && cutMembers.map((c) => (
+                    {msg.hedge && (
+                      <span className="inline-flex items-center gap-1.5 rounded-full border border-[#262932] bg-[#13151B] px-2.5 py-1 font-mono text-[10.5px] text-zinc-400">
+                        backup started after {formatHedgeSeconds(msg.hedge.afterMs)}
+                      </span>
+                    )}
+                    {cutMembers.map((c) => (
                       <span
                         key={c.provider}
                         className="inline-flex items-center gap-1.5 rounded-full border border-[#262932] bg-[#13151B] px-2.5 py-1 text-[11.5px] text-zinc-400"
@@ -301,7 +310,7 @@ export function ThreadCanvas({ messages, catalog, activeProjectName, onUseStarte
               )}
 
               {/* Unobtrusive Adaptive Routing & Consensus Badges */}
-              {(msg.routing || (!msg.streaming && msg.consensus)) && (
+              {(msg.routing || (!msg.streaming && (msg.consensus || msg.hedged))) && (
                 <div className="mb-2 flex flex-wrap items-center gap-1.5 font-mono text-[10.5px] text-zinc-400">
                   {msg.routing && (
                     <span
@@ -321,6 +330,11 @@ export function ThreadCanvas({ messages, catalog, activeProjectName, onUseStarte
                   {effortEntries.length > 0 && (
                     <span className="rounded-full border border-[#252832] bg-[#12141A] px-2 py-0.5 text-zinc-400">
                       effort: {effortEntries.map(([p, ef]) => `${displayProviderName(p)}=${ef}`).join(', ')}
+                    </span>
+                  )}
+                  {!msg.streaming && msg.hedged && (
+                    <span className="rounded-full border border-[#262932] bg-[#14161B] px-2 py-0.5 text-zinc-300">
+                      hedged
                     </span>
                   )}
                   {!msg.streaming && msg.consensus && (
@@ -364,9 +378,20 @@ export function ThreadCanvas({ messages, catalog, activeProjectName, onUseStarte
                 </div>
               )}
 
-              {/* Unified Combined Response */}
+              {/* Unified Combined Response (or Provisional Draft while synthesis refines) */}
               {msg.content ? (
-                <MarkdownView content={msg.content} />
+                <div>
+                  {msg.provisional && (
+                    <div className="mb-2 inline-flex items-center gap-1.5 rounded-full border border-[#262932] bg-[#14161B] px-2.5 py-0.5 font-mono text-[10.5px] text-zinc-400">
+                      <Loader2 className="h-3 w-3 animate-spin text-zinc-400" />
+                      <span>Draft, refining...</span>
+                      {msg.provisionalProvider && (
+                        <span className="text-zinc-500">· {displayProviderName(msg.provisionalProvider)}</span>
+                      )}
+                    </div>
+                  )}
+                  <MarkdownView content={msg.content} />
+                </div>
               ) : msg.streaming ? (
                 <div className="flex items-center gap-2 text-xs text-zinc-500">
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />

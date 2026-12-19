@@ -117,6 +117,8 @@ export interface ThreadMessage {
   synthesisBasis?: string[];
   routing?: MessageRouting;
   consensus?: SynthesisConsensus;
+  hedged?: boolean;
+  hedge?: { from: string; to: string; afterMs: number };
   synthesizer?: string | null;
   skippedSynthesis?: string | null;
   degradedSynthesis?: string | null;
@@ -126,6 +128,8 @@ export interface ThreadMessage {
   source?: 'live_api' | 'plan_fallback';
   dispatchBlockedReason?: string;
   streaming?: boolean;
+  provisional?: boolean;
+  provisionalProvider?: string;
   synthesisStarted?: boolean;
   startedAtMs?: number;
   errorText?: string;
