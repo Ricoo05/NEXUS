@@ -22,6 +22,7 @@ import type {
 } from './types';
 import {
   cancelThreadMessage,
+  checkThreadTopic,
   createThread,
   deleteThread,
   fetchModelCatalog,
@@ -30,7 +31,7 @@ import {
   saveLocalThread,
   sendThreadPrompt,
 } from './v2Api';
-import type { ComposerConfig, FileDiffCard, ModelOption, ProviderExecutionMode, ProviderSelection, ThreadMessage, ThreadRecord } from './v2Types';
+import type { ComposerConfig, FileDiffCard, ModelOption, ProviderExecutionMode, ProviderSelection, ThreadMessage, ThreadRecord, TopicCheckResult } from './v2Types';
 
 const MAX_EVENTS = 500;
 const PROVIDER_ENABLED_KEY = 'nexus.v2.provider_enabled.v1';
@@ -108,6 +109,9 @@ export function App() {
   const [selectedDiff, setSelectedDiff] = useState<FileDiffCard | null>(null);
   const [failover, setFailover] = useState<FailoverOverview | null>(null);
   const [providerOrder, setProviderOrder] = useState<ProviderId[]>([...PROVIDER_IDS]);
+  const [freshChatPerTopic, setFreshChatPerTopic] = useState(true);
+  const [topicShiftHint, setTopicShiftHint] = useState<TopicCheckResult | null>(null);
+  const [keepContextOnce, setKeepContextOnce] = useState(false);
   const [authReports, setAuthReports] = useState<Record<string, AuthCheckReport>>({});
   const [isolation, setIsolation] = useState<IsolationReport | null>(null);
   const [probing, setProbing] = useState(false);
@@ -134,6 +138,9 @@ export function App() {
     if (sg.status === 'fulfilled') {
       const ord = sg.value.effective_provider_order ?? sg.value.settings.provider_order;
       if (ord?.length) setProviderOrder(ord.filter((p): p is ProviderId => (PROVIDER_IDS as readonly string[]).includes(p)));
+      if (typeof sg.value.settings.fresh_chat_per_topic === 'boolean') {
+        setFreshChatPerTopic(sg.value.settings.fresh_chat_per_topic);
+      }
     }
     if (ev.status === 'fulfilled') setEvents(ev.value.events);
     if (ar.status === 'fulfilled') setAuthReports(ar.value.reports ?? {});
@@ -287,6 +294,41 @@ export function App() {
   }, [drawerOpen]);
 
   const activeThread = useMemo(() => threads.find((t) => t.id === activeThreadId) ?? null, [threads, activeThreadId]);
+
+  useEffect(() => {
+    setKeepContextOnce(false);
+    setTopicShiftHint(null);
+  }, [activeThreadId]);
+
+  useEffect(() => {
+    const trimmed = composerText.trim();
+    const words = trimmed ? trimmed.split(/\s+/).filter(Boolean).length : 0;
+    if (
+      sending ||
+      !freshChatPerTopic ||
+      keepContextOnce ||
+      !activeThread ||
+      activeThread.source !== 'live_api' ||
+      activeThread.messages.length === 0 ||
+      words < 6
+    ) {
+      setTopicShiftHint(null);
+      return;
+    }
+    let cancelled = false;
+    const targetProject = activeProjectId !== ALL_PROJECTS ? activeProjectId : undefined;
+    const timer = window.setTimeout(() => {
+      void checkThreadTopic(activeThread.id, trimmed, targetProject).then((res) => {
+        if (cancelled) return;
+        if (res && res.enabled && res.shift) setTopicShiftHint(res);
+        else setTopicShiftHint(null);
+      });
+    }, 400);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [composerText, activeThread, activeProjectId, freshChatPerTopic, keepContextOnce, sending]);
   const activeProject = useMemo(
     () => projects.find((p) => p.project_id === activeProjectId) ?? null,
     [projects, activeProjectId]
@@ -304,6 +346,9 @@ export function App() {
   const handleSend = async (overrideText?: string, simulate = false) => {
     const text = (overrideText ?? composerText).trim();
     if (!text || sending) return;
+    const sendWithKeepContext = keepContextOnce;
+    setKeepContextOnce(false);
+    setTopicShiftHint(null);
     if (!overrideText) setComposerText('');
     setSending(true);
     const controller = new AbortController();
@@ -357,7 +402,7 @@ export function App() {
             upsertThread({ ...withUser, messages: [...nextMsgs], updatedAt: new Date().toISOString() });
           },
         },
-        { simulate, signal: controller.signal }
+        { simulate, signal: controller.signal, keepContext: sendWithKeepContext }
       );
 
       const finalMsgs = withUser.messages.some((m) => m.id === finalAssistant.id)
@@ -418,6 +463,67 @@ export function App() {
       await api.updateSettings({ auto_failover: next });
       await refreshCore();
       notify('info', `Auto failover ${next ? 'enabled' : 'disabled'}.`);
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleToggleFreshChatPerTopic = async () => {
+    const next = !freshChatPerTopic;
+    setFreshChatPerTopic(next);
+    if (!next) setTopicShiftHint(null);
+    try {
+      await api.updateSettings({ fresh_chat_per_topic: next });
+      await refreshCore();
+      notify('info', `Fresh chat per topic ${next ? 'enabled' : 'disabled'}.`);
+    } catch (err) {
+      setFreshChatPerTopic(!next);
+      notify('error', err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleStartFreshThreadFromHint = async () => {
+    const text = composerText.trim();
+    const project = activeThread?.projectId ?? activeProjectId;
+    const title = text.length > 48 ? `${text.slice(0, 48)}…` : (text || 'New topic');
+    try {
+      const created = await createThread(project, title, composerConfig.mode);
+      setThreads((prev) => [created, ...prev.filter((t) => t.id !== created.id)]);
+      setActiveThreadId(created.id);
+      setTopicShiftHint(null);
+      setKeepContextOnce(false);
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleKeepHere = () => {
+    setKeepContextOnce(true);
+    setTopicShiftHint(null);
+  };
+
+  const handleMoveToNewThread = async (promptText: string, assistantMsg: ThreadMessage) => {
+    const proj = assistantMsg.projectId ?? activeThread?.projectId ?? activeProjectId;
+    const title = promptText.trim().length > 48 ? `${promptText.trim().slice(0, 48)}…` : (promptText.trim() || 'New topic');
+    try {
+      const created = await createThread(proj, title, assistantMsg.mode ?? composerConfig.mode);
+      const movedUser: ThreadMessage = {
+        id: `${assistantMsg.id}-user`,
+        role: 'user',
+        content: promptText,
+        createdAt: assistantMsg.createdAt,
+        mode: assistantMsg.mode,
+        projectId: proj,
+      };
+      const movedAsst: ThreadMessage = { ...assistantMsg, topic: undefined };
+      upsertThread({
+        ...created,
+        messages: [movedUser, movedAsst],
+        messageCount: 1,
+        updatedAt: new Date().toISOString(),
+      });
+      setActiveThreadId(created.id);
+      notify('info', `Moved topic to new thread "${title}".`);
     } catch (err) {
       notify('error', err instanceof Error ? err.message : String(err));
     }
@@ -568,7 +674,7 @@ export function App() {
                 type="button"
                 onClick={() => setToast(null)}
                 aria-label="Dismiss notification"
-                className="shrink-0 text-zinc-500 hover:text-zinc-200"
+                className="shrink-0 text-zinc-400 hover:text-zinc-200"
               >
                 <X className="h-3.5 w-3.5" />
               </button>
@@ -587,12 +693,19 @@ export function App() {
             openDrawerTab('diffs');
           }}
           onRetrySimulated={(prompt) => void handleSend(prompt, true)}
+          onMoveToNewThread={(promptText, assistantMsg) => void handleMoveToNewThread(promptText, assistantMsg)}
         />
 
         {/* Sleek Bottom Composer */}
         <Composer
           value={composerText}
-          onChange={setComposerText}
+          onChange={(next) => {
+            setComposerText(next);
+            if (!next.trim()) {
+              setTopicShiftHint(null);
+              setKeepContextOnce(false);
+            }
+          }}
           onSend={() => void handleSend()}
           onStop={handleStop}
           sending={sending}
@@ -609,6 +722,9 @@ export function App() {
           projects={projects}
           activeProjectId={activeProjectId}
           onSelectProject={setActiveProjectId}
+          topicShiftHint={topicShiftHint}
+          onStartFreshThread={() => void handleStartFreshThreadFromHint()}
+          onKeepHere={handleKeepHere}
         />
       </div>
 
@@ -626,6 +742,8 @@ export function App() {
         providerOrder={providerOrder}
         onReorderProviders={handleReorderProviders}
         onToggleAutoFailover={handleToggleAutoFailover}
+        freshChatPerTopic={freshChatPerTopic}
+        onToggleFreshChatPerTopic={handleToggleFreshChatPerTopic}
         onPauseProvider={async (id) => {
           await api.pauseProvider(id);
           await refreshCore();

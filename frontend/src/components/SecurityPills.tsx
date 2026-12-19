@@ -6,7 +6,7 @@ const TONE: Record<Tone, string> = {
   ok: 'border-codex/40 bg-codex/10 text-codex',
   bad: 'border-red-500/40 bg-red-500/10 text-red-300',
   warn: 'border-amber-500/40 bg-amber-500/10 text-amber-300',
-  idle: 'border-surface-border bg-surface-2 text-zinc-500',
+  idle: 'border-surface-border bg-surface-2 text-zinc-400',
 };
 
 function Pill({ tone, icon, children, title }: { tone: Tone; icon: React.ReactNode; children: React.ReactNode; title?: string }) {
@@ -67,7 +67,7 @@ export function SecurityPills({ report, provider }: { report?: AuthCheckReport; 
         </Pill>
       </div>
       {report && (
-        <div className="font-mono text-[10px] tabular-nums text-zinc-500">
+        <div className="font-mono text-[10px] tabular-nums text-zinc-400">
           {report.appcontainer_sid && <span>SID {report.appcontainer_sid} · </span>}
           {report.exit_code !== undefined && <span>exit {report.exit_code} · </span>}
           {report.timed_out !== undefined && <span>timed_out {String(report.timed_out)} · </span>}

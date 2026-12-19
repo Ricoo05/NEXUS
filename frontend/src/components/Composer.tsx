@@ -31,6 +31,9 @@ interface Props {
   projects: ProjectManifest[];
   activeProjectId: string;
   onSelectProject: (id: string) => void;
+  topicShiftHint?: { reason?: string; score?: number } | null;
+  onStartFreshThread?: () => void;
+  onKeepHere?: () => void;
 }
 
 export function Composer({
@@ -49,6 +52,9 @@ export function Composer({
   projects,
   activeProjectId,
   onSelectProject,
+  topicShiftHint,
+  onStartFreshThread,
+  onKeepHere,
 }: Props) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const [openMenu, setOpenMenu] = useState<'mode' | 'models' | 'project' | null>(null);
@@ -126,6 +132,33 @@ export function Composer({
 
   return (
     <div className="shrink-0 px-4 pb-4 pt-2" ref={menuRef}>
+      {topicShiftHint && (
+        <div
+          role="status"
+          className="nx-rise mx-auto mb-2 flex w-full max-w-[860px] flex-wrap items-center justify-between gap-2 rounded-xl border border-nx-line2 bg-nx-panel px-3.5 py-2 text-[12px] text-zinc-200"
+        >
+          <span className="min-w-0 truncate">
+            New topic - start a fresh thread?
+            {topicShiftHint.reason && <span className="ml-2 font-mono text-[10.5px] text-zinc-400">({topicShiftHint.reason})</span>}
+          </span>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              onClick={onStartFreshThread}
+              className="rounded-lg border border-nx-line3 bg-nx-hi px-2.5 py-1 text-[11.5px] font-medium text-zinc-100 transition-colors hover:bg-nx-hover"
+            >
+              New thread
+            </button>
+            <button
+              type="button"
+              onClick={onKeepHere}
+              className="rounded-lg border border-nx-line2 bg-transparent px-2.5 py-1 text-[11.5px] text-zinc-300 transition-colors hover:border-nx-line3 hover:text-zinc-100"
+            >
+              Keep here
+            </button>
+          </div>
+        </div>
+      )}
       <div className="nx-composer mx-auto w-full max-w-[860px]">
         {/* Popovers */}
         {openMenu === 'mode' && (
@@ -149,7 +182,7 @@ export function Composer({
                 >
                   <div className="min-w-0 flex-1">
                     <div className="text-[12.5px] font-medium">{m.label}</div>
-                    <div className="mt-0.5 text-[11px] leading-snug text-zinc-500">{m.description}</div>
+                    <div className="mt-0.5 text-[11px] leading-snug text-zinc-400">{m.description}</div>
                   </div>
                   {selected && <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-400" />}
                 </button>
@@ -166,7 +199,7 @@ export function Composer({
           >
             <div className="mb-2.5 flex items-center justify-between">
               <span className="text-[12px] font-medium text-zinc-200">Models &amp; Reasoning Effort</span>
-              <span className="font-mono text-[10px] text-zinc-500">
+              <span className="font-mono text-[10px] text-zinc-400">
                 {catalogSource === 'live_api' ? 'live /api/models' : 'default catalog'}
               </span>
             </div>
@@ -224,7 +257,7 @@ export function Composer({
                           className="h-3.5 w-3.5 accent-emerald-500"
                         />
                         <span className={`h-2 w-2 rounded-full ${activeOn ? PROVIDER_DOT[pid] : 'bg-zinc-600'}`} />
-                        <span className={activeOn ? '' : 'text-zinc-500'}>{providerDisplay(pid)}</span>
+                        <span className={activeOn ? '' : 'text-zinc-400'}>{providerDisplay(pid)}</span>
                       </label>
 
                       <select
@@ -265,7 +298,7 @@ export function Composer({
                         ))}
                       </select>
                     </div>
-                    <div className="flex items-center justify-between gap-2 pl-4 font-mono text-[9.5px] text-zinc-500">
+                    <div className="flex items-center justify-between gap-2 pl-4 font-mono text-[9.5px] text-zinc-400">
                       <span className="flex items-center gap-1.5">
                         <span>{execMode}</span>
                         {pHealth && (
@@ -290,7 +323,7 @@ export function Composer({
                             }
                           }
                         }}
-                        className="w-32 rounded border border-nx-line2 bg-nx-sunk px-1.5 py-0.5 text-[9.5px] text-zinc-300 placeholder:text-zinc-600 focus:border-zinc-500 focus:outline-none"
+                        className="w-32 rounded border border-nx-line2 bg-nx-sunk px-1.5 py-0.5 text-[9.5px] text-zinc-300 placeholder:text-zinc-400 focus:border-zinc-500 focus:outline-none"
                       />
                     </div>
                   </div>
@@ -310,7 +343,7 @@ export function Composer({
               value={projFilter}
               onChange={(e) => setProjFilter(e.target.value)}
               placeholder="Switch project scope…"
-              className="mb-1.5 w-full rounded-lg border border-nx-line2 bg-nx-sunk px-2.5 py-1.5 text-[12px] text-zinc-100 placeholder:text-zinc-600 focus:outline-none"
+              className="mb-1.5 w-full rounded-lg border border-nx-line2 bg-nx-sunk px-2.5 py-1.5 text-[12px] text-zinc-100 placeholder:text-zinc-400 focus:outline-none"
             />
             <div className="max-h-56 space-y-0.5 overflow-y-auto">
               <button
@@ -334,7 +367,7 @@ export function Composer({
                   }}
                   className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[12px] text-zinc-300 hover:bg-white/[0.06]"
                 >
-                  <FolderGit2 className="h-3.5 w-3.5 text-zinc-500" />
+                  <FolderGit2 className="h-3.5 w-3.5 text-zinc-400" />
                   <span className="truncate">@{p.name}</span>
                 </button>
               ))}
@@ -355,7 +388,7 @@ export function Composer({
             }
           }}
           placeholder={`Ask Claude, Antigravity, and Codex in @${activeProjectLabel}…`}
-          className="block max-h-[220px] w-full resize-none bg-transparent px-4 pt-3.5 pb-2 text-[14px] leading-relaxed text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
+          className="block max-h-[220px] w-full resize-none bg-transparent px-4 pt-3.5 pb-2 text-[14px] leading-relaxed text-zinc-100 placeholder:text-zinc-400 focus:outline-none"
         />
 
         {/* Inline Pill Bar */}

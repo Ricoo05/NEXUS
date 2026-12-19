@@ -71,7 +71,7 @@ export function SyncAgentsModal({ project, onClose, onSync }: Props) {
             <div className="space-y-1.5 rounded-lg border border-nx-line2 bg-nx-panel p-3">
               <div className="flex items-center justify-between text-[11px] font-medium text-zinc-300">
                 <span>{preview.dry_run ? 'Dry-run preview' : 'Applied'}</span>
-                <span className="font-mono text-zinc-500">{preview.changed.length} changed</span>
+                <span className="font-mono text-zinc-400">{preview.changed.length} changed</span>
               </div>
               <ul className="space-y-1 font-mono text-[11px]">
                 {preview.files.map((f) => (

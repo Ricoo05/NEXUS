@@ -104,6 +104,22 @@ export interface SynthesisConsensus {
   centrality?: Record<string, number>;
 }
 
+export interface TopicMetadata {
+  shift: boolean;
+  score: number;
+  reason: string;
+  fresh_context: boolean;
+  new_thread_suggested?: boolean;
+}
+
+export interface TopicCheckResult {
+  shift: boolean;
+  score: number;
+  reason: string;
+  enabled: boolean;
+  project_id?: string;
+}
+
 export interface ThreadMessage {
   id: string;
   role: 'user' | 'assistant';
@@ -119,6 +135,7 @@ export interface ThreadMessage {
   consensus?: SynthesisConsensus;
   hedged?: boolean;
   hedge?: { from: string; to: string; afterMs: number };
+  topic?: TopicMetadata;
   synthesizer?: string | null;
   skippedSynthesis?: string | null;
   degradedSynthesis?: string | null;

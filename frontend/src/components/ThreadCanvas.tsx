@@ -25,6 +25,7 @@ interface Props {
   onUseStarter: (text: string) => void;
   onOpenDiffInDrawer: (diff: FileDiffCard) => void;
   onRetrySimulated?: (prompt: string) => void;
+  onMoveToNewThread?: (promptText: string, assistantMsg: ThreadMessage) => void;
 }
 
 const STARTERS = [
@@ -43,7 +44,7 @@ function DiffCard({ card, onOpenDrawer }: { card: FileDiffCard; onOpenDrawer: ()
           onClick={() => setOpen((v) => !v)}
           className="flex min-w-0 flex-1 items-center gap-2 text-left text-zinc-200 hover:text-white"
         >
-          {open ? <ChevronDown className="h-3.5 w-3.5 shrink-0 text-zinc-500" /> : <ChevronRight className="h-3.5 w-3.5 shrink-0 text-zinc-500" />}
+          {open ? <ChevronDown className="h-3.5 w-3.5 shrink-0 text-zinc-400" /> : <ChevronRight className="h-3.5 w-3.5 shrink-0 text-zinc-400" />}
           <FileDiff className="h-3.5 w-3.5 shrink-0 text-zinc-400" />
           <span className="truncate font-mono text-[12px]">{card.path}</span>
           <span className="shrink-0 font-mono text-[11px] text-emerald-400">+{card.additions}</span>
@@ -95,7 +96,7 @@ function CompareAccordion({ contributions, catalog }: { contributions: ProviderC
           {open ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
           <span>Compare {contributions.map((c) => providerDisplay(c.provider)).join(' · ')}</span>
         </span>
-        <span className="font-mono text-[10.5px] text-zinc-500">{contributions.length} perspectives</span>
+        <span className="font-mono text-[10.5px] text-zinc-400">{contributions.length} perspectives</span>
       </button>
 
       {open && (
@@ -134,7 +135,7 @@ function CompareAccordion({ contributions, catalog }: { contributions: ProviderC
                       <span className={`h-2 w-2 rounded-full ${PROVIDER_DOT[c.provider]}`} />
                       {providerDisplay(c.provider)}
                     </span>
-                    <span className="truncate font-mono text-[10px] text-zinc-500">
+                    <span className="truncate font-mono text-[10px] text-zinc-400">
                       {modelLabel(catalog, c.model)} · {c.effort}
                     </span>
                   </div>
@@ -148,7 +149,7 @@ function CompareAccordion({ contributions, catalog }: { contributions: ProviderC
                     </div>
                   )}
                   {typeof c.latencyMs === 'number' && (
-                    <div className="mt-2 font-mono text-[10px] text-zinc-600">{c.latencyMs}ms</div>
+                    <div className="mt-2 font-mono text-[10px] text-zinc-400">{c.latencyMs}ms</div>
                   )}
                 </div>
               ))}
@@ -164,7 +165,7 @@ function CompareAccordion({ contributions, catalog }: { contributions: ProviderC
                       <span className={`h-2 w-2 rounded-full ${PROVIDER_DOT[c.provider]}`} />
                       {providerDisplay(c.provider)}
                     </span>
-                    <span className="font-mono text-[10.5px] text-zinc-500">
+                    <span className="font-mono text-[10.5px] text-zinc-400">
                       {modelLabel(catalog, c.model)} · {c.effort}
                       {typeof c.latencyMs === 'number' ? ` · ${c.latencyMs}ms` : ''}
                     </span>
@@ -184,7 +185,7 @@ function CompareAccordion({ contributions, catalog }: { contributions: ProviderC
   );
 }
 
-export function ThreadCanvas({ messages, catalog, activeProjectName, onUseStarter, onOpenDiffInDrawer, onRetrySimulated }: Props) {
+export function ThreadCanvas({ messages, catalog, activeProjectName, onUseStarter, onOpenDiffInDrawer, onRetrySimulated, onMoveToNewThread }: Props) {
   const bottomRef = useRef<HTMLDivElement>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const hasStreaming = messages.some((m) => m.streaming);
@@ -237,7 +238,7 @@ export function ThreadCanvas({ messages, catalog, activeProjectName, onUseStarte
   return (
     <div className="flex-1 overflow-y-auto px-4 py-6">
       <div className="mx-auto w-full max-w-[860px] space-y-7">
-        {messages.map((msg) => {
+        {messages.map((msg, msgIdx) => {
           if (msg.role === 'user') {
             const modeLabel = EXECUTION_MODES.find((m) => m.id === msg.mode)?.short;
             return (
@@ -245,12 +246,20 @@ export function ThreadCanvas({ messages, catalog, activeProjectName, onUseStarte
                 <div className="nx-user-bubble max-w-[82%] rounded-[20px] px-4 py-2.5 text-[14px] leading-relaxed text-zinc-100 whitespace-pre-wrap break-words">
                   {msg.content}
                 </div>
-                <div className="mt-1 flex items-center gap-2 px-1 font-mono text-[10px] text-zinc-600">
+                <div className="mt-1 flex items-center gap-2 px-1 font-mono text-[10px] text-zinc-400">
                   {modeLabel && <span>{modeLabel}</span>}
                   {msg.projectId && <span>@{msg.projectId}</span>}
                 </div>
               </div>
             );
+          }
+
+          let precedingUserPrompt = '';
+          for (let k = msgIdx - 1; k >= 0; k--) {
+            if (messages[k].role === 'user') {
+              precedingUserPrompt = messages[k].content;
+              break;
+            }
           }
 
           const thinking = (msg.contributions ?? []).filter((c) => c.status === 'thinking');
@@ -274,7 +283,7 @@ export function ThreadCanvas({ messages, catalog, activeProjectName, onUseStarte
                         <Loader2 className="h-3 w-3 animate-spin text-zinc-400" />
                         <span className={`h-1.5 w-1.5 rounded-full ${PROVIDER_DOT[c.provider]}`} />
                         <span>{providerDisplay(c.provider)}</span>
-                        <span className="font-mono text-[10.5px] text-zinc-500">
+                        <span className="font-mono text-[10.5px] text-zinc-400">
                           {modelLabel(catalog, c.model)} · {c.effort}
                         </span>
                       </span>
@@ -290,7 +299,7 @@ export function ThreadCanvas({ messages, catalog, activeProjectName, onUseStarte
                         className="inline-flex items-center gap-1.5 rounded-full border border-nx-line2 bg-nx-panel px-2.5 py-1 text-[11.5px] text-zinc-400"
                       >
                         <span>{providerDisplay(c.provider)}</span>
-                        <span className="font-mono text-[10px] text-zinc-500">cut to save time</span>
+                        <span className="font-mono text-[10px] text-zinc-400">cut to save time</span>
                       </span>
                     ))}
                     {msg.streaming && errored.map((c) => (
@@ -306,8 +315,8 @@ export function ThreadCanvas({ messages, catalog, activeProjectName, onUseStarte
                   {thinking.some((c) => c.content.trim()) && (
                     <div className="space-y-1 pl-1">
                       {thinking.filter((c) => c.content.trim()).map((c) => (
-                        <div key={`${c.provider}-preview`} className="truncate font-mono text-[11px] text-zinc-500">
-                          <span className="text-zinc-400">{providerDisplay(c.provider)}:</span> {c.content.trim().slice(-140)}
+                        <div key={`${c.provider}-preview`} className="truncate font-mono text-[11px] text-zinc-400">
+                          <span className="text-zinc-300">{providerDisplay(c.provider)}:</span> {c.content.trim().slice(-140)}
                         </div>
                       ))}
                     </div>
@@ -315,21 +324,40 @@ export function ThreadCanvas({ messages, catalog, activeProjectName, onUseStarte
                 </div>
               )}
 
-              {/* Unobtrusive Adaptive Routing & Consensus Badges */}
-              {(msg.routing || (!msg.streaming && (msg.consensus || msg.hedged))) && (
+              {/* Unobtrusive Adaptive Routing, Fresh Topic & Consensus Badges */}
+              {(msg.topic?.fresh_context || msg.routing || (!msg.streaming && (msg.consensus || msg.hedged))) && (
                 <div className="mb-2 flex flex-wrap items-center gap-1.5 font-mono text-[10.5px] text-zinc-400">
+                  {msg.topic?.fresh_context && (
+                    <>
+                      <span
+                        title={msg.topic.reason || undefined}
+                        className="inline-flex items-center gap-1 rounded-full border border-nx-line2 bg-nx-panel px-2 py-0.5 text-zinc-300"
+                      >
+                        New topic - fresh context
+                      </span>
+                      {!msg.streaming && onMoveToNewThread && precedingUserPrompt && (
+                        <button
+                          type="button"
+                          onClick={() => onMoveToNewThread(precedingUserPrompt, msg)}
+                          className="rounded-full border border-nx-line2 bg-nx-hi px-2 py-0.5 text-zinc-200 transition-colors hover:border-nx-line3 hover:bg-nx-hover"
+                        >
+                          Move to new thread
+                        </button>
+                      )}
+                    </>
+                  )}
                   {msg.routing && (
                     <span
                       title={msg.routing.reason}
                       className="inline-flex items-center gap-1 rounded-full border border-nx-line2 bg-nx-panel px-2 py-0.5 text-zinc-300"
                     >
                       <span>{msg.routing.requested}</span>
-                      <span className="text-zinc-500">→</span>
+                      <span className="text-zinc-400">→</span>
                       <span>{msg.routing.resolved}</span>
                     </span>
                   )}
                   {msg.routing?.reason && (
-                    <span className="max-w-full truncate text-zinc-500" title={msg.routing.reason}>
+                    <span className="max-w-full truncate text-zinc-400" title={msg.routing.reason}>
                       {msg.routing.reason}
                     </span>
                   )}
@@ -392,21 +420,21 @@ export function ThreadCanvas({ messages, catalog, activeProjectName, onUseStarte
                       <Loader2 className="h-3 w-3 animate-spin text-zinc-400" />
                       <span>Draft, refining...</span>
                       {msg.provisionalProvider && (
-                        <span className="text-zinc-500">· {displayProviderName(msg.provisionalProvider)}</span>
+                        <span className="text-zinc-400">· {displayProviderName(msg.provisionalProvider)}</span>
                       )}
                     </div>
                   )}
                   <MarkdownView content={msg.content} />
                 </div>
               ) : msg.streaming ? (
-                <div className="flex items-center gap-2 text-xs text-zinc-500">
+                <div className="flex items-center gap-2 text-xs text-zinc-400">
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
                   <span>
                     {msg.synthesisStarted || thinking.length === 0
                       ? 'Synthesizing response…'
                       : `Running ${thinking.map((c) => providerDisplay(c.provider)).join(', ')}…`}
                   </span>
-                  {elapsedSec !== null && <span className="font-mono text-[11px] text-zinc-600">{elapsedSec}s</span>}
+                  {elapsedSec !== null && <span className="font-mono text-[11px] text-zinc-400">{elapsedSec}s</span>}
                 </div>
               ) : null}
 
@@ -442,7 +470,7 @@ export function ThreadCanvas({ messages, catalog, activeProjectName, onUseStarte
 
               {/* Subtle honest source tag */}
               {msg.source === 'plan_fallback' && (
-                <div className="mt-2 font-mono text-[10.5px] text-zinc-600">
+                <div className="mt-2 font-mono text-[10.5px] text-zinc-400">
                   Persisted via /api/v1/plans/submit (waiting for /api/threads council backend)
                 </div>
               )}

@@ -18,6 +18,8 @@ import type {
   SynthesisConsensus,
   ThreadMessage,
   ThreadRecord,
+  TopicCheckResult,
+  TopicMetadata,
 } from './v2Types';
 
 const LOCAL_THREADS_KEY = 'nexus.v2.threads.v2';
@@ -209,6 +211,19 @@ function parseConsensus(raw: unknown): SynthesisConsensus | undefined {
   };
 }
 
+function parseTopic(raw: unknown): TopicMetadata | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const t = raw as Record<string, unknown>;
+  if (typeof t.shift !== 'boolean' && typeof t.fresh_context !== 'boolean') return undefined;
+  return {
+    shift: Boolean(t.shift),
+    score: typeof t.score === 'number' ? t.score : 0,
+    reason: typeof t.reason === 'string' ? t.reason : '',
+    fresh_context: Boolean(t.fresh_context),
+    new_thread_suggested: typeof t.new_thread_suggested === 'boolean' ? t.new_thread_suggested : undefined,
+  };
+}
+
 /** Expand a CONTRACT.md §2 message object (one turn = user prompt + synthesis/agents) into UI messages. */
 export function expandContractMessage(raw: Record<string, unknown>): ThreadMessage[] {
   const id = String(raw.id ?? `msg-${Date.now()}`);
@@ -270,6 +285,7 @@ export function expandContractMessage(raw: Record<string, unknown>): ThreadMessa
   const status = String(raw.status ?? 'done');
   const routing = parseRouting(raw.routing);
   const consensus = parseConsensus(synth?.consensus);
+  const topic = parseTopic(raw.topic);
   const assistantMsg: ThreadMessage = {
     id,
     role: 'assistant',
@@ -284,6 +300,7 @@ export function expandContractMessage(raw: Record<string, unknown>): ThreadMessa
     routing,
     consensus,
     hedged: Boolean(synth?.hedged),
+    topic,
     synthesizer: synth && typeof synth.synthesizer === 'string' ? synth.synthesizer : null,
     skippedSynthesis: synth && typeof synth.skipped_synthesis === 'string' ? synth.skipped_synthesis : null,
     degradedSynthesis: synth && typeof synth.degraded === 'string' ? synth.degraded : null,
@@ -384,6 +401,34 @@ export interface StreamCallbacks {
   onMessageIdAssigned?: (messageId: string) => void;
 }
 
+export async function checkThreadTopic(
+  threadId: string,
+  prompt: string,
+  projectId?: string
+): Promise<TopicCheckResult | null> {
+  try {
+    const res = await fetch(`${API_BASE}/api/threads/${encodeURIComponent(threadId)}/topic-check`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        prompt,
+        ...(projectId ? { project_id: projectId } : {}),
+      }),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as Record<string, unknown>;
+    return {
+      shift: Boolean(data.shift),
+      score: typeof data.score === 'number' ? data.score : 0,
+      reason: typeof data.reason === 'string' ? data.reason : '',
+      enabled: data.enabled !== false,
+      project_id: typeof data.project_id === 'string' ? data.project_id : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Send a prompt per CONTRACT.md §3 & §4 (`POST /api/threads/{id}/messages` → 202 + `stream_url`).
  * - Handles `409 dispatch_unavailable` honestly without fabricating responses (UI offers Simulated Preview).
@@ -394,7 +439,7 @@ export async function sendThreadPrompt(
   prompt: string,
   config: ComposerConfig,
   callbacks: StreamCallbacks,
-  options?: { simulate?: boolean; signal?: AbortSignal }
+  options?: { simulate?: boolean; signal?: AbortSignal; keepContext?: boolean }
 ): Promise<ThreadMessage> {
   const simulate = Boolean(options?.simulate);
   const assistantId = `msg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -437,18 +482,31 @@ export async function sendThreadPrompt(
           provider_configs: config.providers,
           primary: config.primary,
           simulate,
+          ...(options?.keepContext ? { keep_context: true } : {}),
         }),
         signal: options?.signal,
       });
 
       if (res.status === 202 || res.ok) {
-        const body = (await res.json()) as { message_id?: string; stream_url?: string; simulated?: boolean };
+        const body = (await res.json()) as {
+          message_id?: string;
+          stream_url?: string;
+          simulated?: boolean;
+          new_thread_suggested?: boolean;
+          topic?: Record<string, unknown>;
+        };
         if (body.stream_url) {
           const realId = body.message_id ?? assistantId;
+          const initialTopic =
+            parseTopic(body.topic) ??
+            (body.new_thread_suggested
+              ? { shift: true, score: 0, reason: 'new topic', fresh_context: true, new_thread_suggested: true }
+              : undefined);
           const streamMsg: ThreadMessage = {
             ...initial,
             id: realId,
             simulated: Boolean(body.simulated ?? simulate),
+            topic: initialTopic,
           };
           if (realId !== assistantId && callbacks.onReplacePlaceholder) {
             callbacks.onReplacePlaceholder(assistantId, streamMsg);
@@ -784,6 +842,7 @@ export async function consumeContractSse(
               errorText: current.errorText,
               hedge: current.hedge,
               hedged: asst.hedged || current.hedged,
+              topic: asst.topic ?? current.topic,
               provisional: false,
               provisionalProvider: undefined,
               contributions: mergedContribs,

@@ -22,10 +22,10 @@ function highlightCode(code: string, lang: string): React.ReactNode[] {
     if (isMarkup) {
       if (match[1]) cls = 'text-emerald-300/90';
       else if (match[2]) cls = 'text-sky-300';
-      else if (match[3]) cls = 'text-zinc-500 italic';
+      else if (match[3]) cls = 'text-zinc-400 italic';
       else if (match[4]) cls = 'text-amber-300';
     } else {
-      if (match[1]) cls = 'text-zinc-500 italic';
+      if (match[1]) cls = 'text-zinc-400 italic';
       else if (match[2]) cls = 'text-emerald-300/90';
       else if (match[3]) cls = 'text-sky-300';
       else if (match[4]) cls = 'text-amber-300';
@@ -179,7 +179,7 @@ export function MarkdownView({ content }: { content: string }) {
         i++;
       }
       blocks.push(
-        <ul key={`ul-${k++}`} className="my-2 list-disc space-y-1 pl-5 text-[14px] leading-relaxed text-zinc-200 marker:text-zinc-500">
+        <ul key={`ul-${k++}`} className="my-2 list-disc space-y-1 pl-5 text-[14px] leading-relaxed text-zinc-200 marker:text-zinc-400">
           {items.map((it, idx) => (
             <li key={idx}>{renderInline(it)}</li>
           ))}
@@ -194,7 +194,7 @@ export function MarkdownView({ content }: { content: string }) {
         i++;
       }
       blocks.push(
-        <ol key={`ol-${k++}`} className="my-2 list-decimal space-y-1 pl-5 text-[14px] leading-relaxed text-zinc-200 marker:text-zinc-500">
+        <ol key={`ol-${k++}`} className="my-2 list-decimal space-y-1 pl-5 text-[14px] leading-relaxed text-zinc-200 marker:text-zinc-400">
           {items.map((it, idx) => (
             <li key={idx}>{renderInline(it)}</li>
           ))}
