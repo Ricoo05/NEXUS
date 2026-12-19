@@ -315,6 +315,9 @@ class Coordinator:
                 gate=self._council_gate,
                 project_context=self._thread_project_context,
                 worktree_for=lambda project_id, _provider, _part: projects_mod.resolve_project_root(self.store, project_id),
+                telemetry_load=self.store.load_provider_telemetry,
+                telemetry_save=self.store.save_provider_telemetry,
+                fresh_topic=lambda: bool(self.store.get_settings().get("fresh_chat_per_topic", True)),
             )
         return self._orchestrator
 

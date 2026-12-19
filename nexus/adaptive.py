@@ -293,3 +293,45 @@ def build_synthesis_prompt(
         "6. End with a short 'Where they differed' note only if there were real differences, naming the providers.\n\n"
         f"CONSENSUS BRIEFING: {briefing}\n\n{listing}\n\nORIGINAL REQUEST:\n{request_text.strip()}"
     )
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Fresh chat per topic
+# ---------------------------------------------------------------------------------------------------------------------
+_FOLLOW_UP_CUES = (
+    "and ", "also ", "then ", "continue", "go on", "keep going", "ok", "okay", "yes", "no ", "why", "how about", "what about", "what if",
+    "it ", "that ", "this ", "those ", "these ", "them ", "same ", "again", "more ", "another ", "instead", "now ", "next", "thanks", "thank you",
+)
+
+
+@dataclass(frozen=True)
+class TopicCheck:
+    shift: bool
+    score: float          # similarity of the new prompt to the recent conversation (0..1)
+    reason: str
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"shift": self.shift, "score": round(self.score, 3), "reason": self.reason}
+
+
+def detect_topic_shift(recent_turns: Sequence[str], prompt: str, *, project_changed: bool = False) -> TopicCheck:
+    """Decide whether ``prompt`` starts a new topic relative to the thread's recent turns (user prompts and answers).
+
+    Conservative on purpose: a wrongly split thread loses context, a wrongly kept thread only costs a few tokens, so anything that
+    looks like a follow-up, a short message or a reference to earlier text is kept in the same thread.
+    """
+    if project_changed:
+        return TopicCheck(True, 0.0, "different project")
+    context = " ".join(t for t in recent_turns if t).strip()
+    if not context:
+        return TopicCheck(False, 1.0, "empty thread")
+    lowered = (prompt or "").strip().casefold()
+    terms = _term_counts(prompt)
+    if len(terms) < 4 or len(lowered.split()) < 6:
+        return TopicCheck(False, 1.0, "short message treated as a follow-up")
+    if any(lowered.startswith(cue) for cue in _FOLLOW_UP_CUES):
+        return TopicCheck(False, 1.0, "follow-up wording")
+    score = similarity(prompt, context)
+    if score < 0.06:
+        return TopicCheck(True, score, "no overlap with the recent conversation")
+    return TopicCheck(False, score, "related to the recent conversation")

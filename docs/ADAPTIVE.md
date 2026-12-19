@@ -42,3 +42,26 @@ The decision is recorded in `message.routing`:
 - Project context is cached for 30 s per project.
 
 Telemetry (runs, ok, rolling duration) is process-local and comes only from real outcomes; simulated runs never update it.
+
+## Persisted provider history
+
+Real (non-simulated) run outcomes are saved per provider in the `provider_telemetry` table (`runs`, `ok`, `avg_ms`) and loaded when
+the orchestrator starts. Reliability ranking, hedged failover (needs >= 3 real runs) and synthesizer choice therefore work from the
+first request after an app restart. Counts are halved once `runs` passes 60 so recent behaviour keeps dominating. Skipped and
+cancelled members are never counted. A failing save or a corrupt table never affects a run.
+
+## Fresh chat per topic
+
+Setting `fresh_chat_per_topic` (default **on**, `PUT /api/v1/settings`). When on, every new message in a thread is compared with the
+thread's last three finished turns (prompt + answer) by `adaptive.detect_topic_shift`:
+
+- different project, or a lexical similarity below 0.06 to the recent conversation -> **new topic**;
+- short messages (< 6 words), follow-up wording ("and", "why", "that", "continue", ...) and anything overlapping the thread are never split.
+  The detector is deliberately conservative: a wrongly kept thread costs a few tokens, a wrongly split one loses context.
+
+On a new topic the message runs **without the old history** (faster, cheaper, unbiased), is stored with
+`topic: {shift, score, reason, fresh_context}` and the `POST /api/threads/{id}/messages` response carries `new_thread_suggested: true`
+so a UI can move the conversation into a new thread. Send `"keep_context": true` to override a single message.
+
+`POST /api/threads/{id}/topic-check {"prompt": "...", "project_id": "..."}` -> `{shift, score, reason, enabled, project_id}` lets a UI
+ask *before* sending (and open a fresh thread itself). `enabled` reports the setting.

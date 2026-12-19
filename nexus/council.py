@@ -23,7 +23,7 @@ import uuid
 from typing import Any, Callable, Iterator, Mapping, Protocol, Sequence
 
 from .adaptive import (
-    AUTO_MODE, analyze_consensus, build_synthesis_prompt, classify_task, pick_synthesizer, rank_chain, resolve_mode, tune_effort,
+    AUTO_MODE, analyze_consensus, detect_topic_shift, build_synthesis_prompt, classify_task, pick_synthesizer, rank_chain, resolve_mode, tune_effort,
     DOMAIN_AFFINITY,
 )
 from .model_catalog import CatalogError, MODES, PROVIDERS, _model_entry, build_model_args, load_catalog, provider_efforts, resolve_provider_configs
@@ -468,6 +468,9 @@ class Orchestrator:
         worktree_for: Callable[[str, str, str], Path | None] | None = None,
         allowed_paths_for: Callable[[str], Sequence[str]] | None = None,
         max_workers: int = 6,
+        telemetry_load: Callable[[], Mapping[str, Mapping[str, float]]] | None = None,
+        telemetry_save: Callable[[str, dict[str, float]], None] | None = None,
+        fresh_topic: Callable[[], bool] = lambda: True,
     ):
         self.store = store
         self.live_runner = live_runner
@@ -488,6 +491,15 @@ class Orchestrator:
         self._lock = threading.Lock()
         # Process-local telemetry from real outcomes (never invented): runs, ok, rolling average duration per provider.
         self._stats: dict[str, dict[str, float]] = {}
+        self._telemetry_save = telemetry_save
+        self.fresh_topic = fresh_topic
+        if telemetry_load is not None:
+            try:  # persisted history survives restarts; a corrupt or missing table must never block startup
+                for provider, v in telemetry_load().items():
+                    if provider in PROVIDERS:
+                        self._stats[provider] = {"runs": float(v["runs"]), "ok": float(v["ok"]), "avg_ms": float(v["avg_ms"])}
+            except Exception:  # noqa: BLE001
+                self._stats = {}
         self._cut_futures: dict[str, list[Any]] = {}  # message_id -> cancelled futures to join before message_done
         self._cut: set[tuple[str, str]] = set()  # (message_id, provider) members cut as stragglers: their late events are muted
         self._ctx_cache: dict[str, tuple[float, str]] = {}
@@ -523,6 +535,22 @@ class Orchestrator:
         return {"thread": thread, "messages": self.store.list_messages(thread_id)}
 
     # --- messages ------------------------------------------------------------------------------------------------
+    def check_topic(self, thread_id: str, prompt: str, project_id: str | None = None) -> dict[str, Any]:
+        """Would this prompt be a new topic for the thread? UIs call this before sending to open a fresh thread instead."""
+        thread = self.store.get_thread(thread_id)
+        if not thread:
+            raise ApiError(404, "thread_not_found")
+        done = [m for m in self.store.list_messages(thread_id) if m.get("status") in {"done", "failed"}]
+        recent: list[str] = []
+        for m in done[-3:]:
+            recent.append(str(m.get("prompt") or ""))
+            answer = (m.get("synthesis") or {}).get("text") or next(
+                (a.get("text") for a in (m.get("agents") or {}).values() if a.get("status") == "ok" and a.get("text")), "")
+            recent.append(str(answer or ""))
+        changed = bool(project_id) and project_id != thread["project_id"] and "all-projects" not in {project_id, thread["project_id"]}
+        check = detect_topic_shift(recent, prompt, project_changed=changed)
+        return {**check.as_dict(), "enabled": bool(self.fresh_topic()), "project_id": thread["project_id"]}
+
     def post_message(self, thread_id: str, body: Mapping[str, Any]) -> dict[str, Any]:
         thread = self.store.get_thread(thread_id)
         if not thread:
@@ -584,6 +612,14 @@ class Orchestrator:
             self._cancel[message["id"]] = threading.Event()
             self._done[message["id"]] = threading.Event()
         history = [m for m in self.store.list_messages(thread_id) if m.get("status") in {"done", "failed"}]
+        topic_info: dict[str, Any] | None = None
+        if history and self.fresh_topic() and body.get("keep_context") is not True:
+            topic = self.check_topic(thread_id, str(prompt), project_id if isinstance(project_id, str) else None)
+            if topic["shift"]:
+                # A new topic must not inherit the old conversation: it wastes tokens, adds latency and biases the answer.
+                history = []
+                topic_info = {"shift": True, "score": topic["score"], "reason": topic["reason"], "fresh_context": True, "new_thread_suggested": True}
+                message["topic"] = topic_info
         self.store.save_message(message)
         self._runs.submit(self._run_guarded, message["id"], history)
         return {
@@ -591,6 +627,7 @@ class Orchestrator:
             "stream_url": f"/api/threads/{thread_id}/stream?message_id={message['id']}",
             "status": "queued",
             "simulated": simulate,
+            **({"new_thread_suggested": True, "topic": topic_info} if topic_info else {}),
         }
 
     def wait(self, message_id: str, timeout: float = 30.0) -> dict[str, Any]:
@@ -709,14 +746,28 @@ class Orchestrator:
         return mode, {"requested": AUTO_MODE, "resolved": mode, "reason": reason, "order": order, "profile": profile.as_dict(),
                       "effort_adjustments": efforts}
 
+    TELEMETRY_WINDOW = 60.0  # when exceeded, halve the counts so recent behaviour keeps dominating
+
     def _note_outcome(self, provider: str, outcome: "AgentOutcome") -> None:
-        if outcome.status in {"quota", "timeout"} or outcome.error_code in HANDOFF_ERROR_CODES or outcome.status in {"ok", "failed"}:
-            with self._lock:
-                s = self._stats.setdefault(provider, {"runs": 0.0, "ok": 0.0, "avg_ms": 0.0})
-                s["runs"] += 1
-                if outcome.status == "ok":
-                    s["ok"] += 1
-                    s["avg_ms"] = float(outcome.duration_ms) if s["ok"] == 1 else 0.7 * s["avg_ms"] + 0.3 * float(outcome.duration_ms)
+        if outcome.status not in {"ok", "failed", "quota", "timeout"}:
+            return  # skipped/cancelled members say nothing about the provider's reliability
+        if outcome.error_code == "cancelled":
+            return
+        with self._lock:
+            s = self._stats.setdefault(provider, {"runs": 0.0, "ok": 0.0, "avg_ms": 0.0})
+            s["runs"] += 1
+            if outcome.status == "ok":
+                s["ok"] += 1
+                s["avg_ms"] = float(outcome.duration_ms) if s["ok"] <= 1 else 0.7 * s["avg_ms"] + 0.3 * float(outcome.duration_ms)
+            if s["runs"] > self.TELEMETRY_WINDOW:
+                s["runs"] *= 0.5
+                s["ok"] *= 0.5
+            snapshot = dict(s)
+        if self._telemetry_save is not None:
+            try:
+                self._telemetry_save(provider, snapshot)
+            except Exception:  # noqa: BLE001 - telemetry is best-effort
+                pass
 
     def provider_stats(self) -> dict[str, dict[str, float]]:
         with self._lock:

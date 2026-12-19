@@ -115,6 +115,7 @@ class SettingsUpdate(BaseModel):
     deadline_seconds: int | None = Field(default=None, ge=30, le=7200)
     review_policy: str | None = None
     paid_api_fallback: bool | None = None
+    fresh_chat_per_topic: bool | None = None
     provider_order: list[str] | None = None
 
 
@@ -641,6 +642,16 @@ def create_app(
     def post_thread_message(thread_id: str, body: dict[str, Any] = Body(...)):
         try:
             return coordinator.orchestrator.post_message(thread_id, body)
+        except ApiError as exc:
+            return _api_error(exc)
+
+    @app.post("/api/threads/{thread_id}/topic-check")
+    def topic_check(thread_id: str, body: dict[str, Any] = Body(...)):
+        prompt = body.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip():
+            return _api_error(ApiError(422, "invalid_request", details=[{"field": "prompt", "msg": "required, non-empty string"}]))
+        try:
+            return coordinator.orchestrator.check_topic(thread_id, prompt, body.get("project_id") if isinstance(body.get("project_id"), str) else None)
         except ApiError as exc:
             return _api_error(exc)
 

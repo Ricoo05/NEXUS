@@ -331,3 +331,136 @@ class CleanupAndProvisionalTests(unittest.TestCase):
         orch = make(ScriptedRunner({p: ("alpha beta gamma delta " * 5, 0.0) for p in ORDER}))
         msg = post(orch, {"prompt": "hello", "mode": "council"})
         self.assertNotIn("provisional_answer", [e["event"] for e in orch.store.list_events(msg["id"])])
+
+
+class TelemetryPersistenceTests(unittest.TestCase):
+    def test_store_roundtrip_and_orchestrator_reload(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from nexus.store import Store
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Store(Path(tmp) / "n.sqlite3")
+            self.assertEqual(store.load_provider_telemetry(), {})
+            kw = dict(telemetry_load=store.load_provider_telemetry, telemetry_save=store.save_provider_telemetry)
+            first = make(ScriptedRunner({}), **kw)
+            for ms in (1000, 2000, 3000):
+                first._note_outcome("claude", AgentOutcome(status="ok", duration_ms=ms))
+            first._note_outcome("claude", AgentOutcome(status="failed", error_code="runtime_error"))
+            first._note_outcome("claude", AgentOutcome(status="skipped", error_code="straggler_cut"))   # ignored
+            first._note_outcome("claude", AgentOutcome(status="failed", error_code="cancelled"))        # ignored
+            second = make(ScriptedRunner({}), **kw)  # simulates an app restart
+            self.assertEqual(second.provider_stats()["claude"]["runs"], 4.0)
+            self.assertEqual(second.provider_stats()["claude"]["ok"], 3.0)
+            self.assertGreater(second._hedge_delay("claude") or 0, 0)  # history is enough to arm hedging after restart
+
+    def test_window_halves_counts_and_save_failures_are_harmless(self) -> None:
+        def boom(*_a, **_k):
+            raise RuntimeError("disk full")
+        orch = make(ScriptedRunner({}), telemetry_save=boom)
+        for _ in range(61):
+            orch._note_outcome("codex", AgentOutcome(status="ok", duration_ms=100))
+        s = orch.provider_stats()["codex"]
+        self.assertLessEqual(s["runs"], 60.0)
+        self.assertAlmostEqual(s["ok"] / s["runs"], 1.0)
+
+    def test_corrupt_load_does_not_block_startup(self) -> None:
+        def bad():
+            raise RuntimeError("corrupt")
+        orch = make(ScriptedRunner({}), telemetry_load=bad)
+        self.assertEqual(orch.provider_stats(), {})
+
+
+class FreshChatPerTopicTests(unittest.TestCase):
+    CTX = ["Explain how the SQLite write ahead log works and how checkpoints interact with readers in the database.",
+           "The write ahead log appends changes to a separate file and checkpoints merge them back into the database file."]
+
+    def test_detector(self) -> None:
+        from nexus.adaptive import detect_topic_shift
+        self.assertFalse(detect_topic_shift([], "Write a haiku about autumn rain over the quiet harbour town").shift)
+        self.assertTrue(detect_topic_shift(self.CTX, "Plan a three day itinerary for Kyoto covering temples, food markets and gardens").shift)
+        self.assertFalse(detect_topic_shift(self.CTX, "Does the checkpoint block readers while the write ahead log is being merged into the database file?").shift)
+        self.assertFalse(detect_topic_shift(self.CTX, "why?").shift)                                                   # short
+        self.assertFalse(detect_topic_shift(self.CTX, "and what about the temples in Kyoto on a rainy day please").shift)  # follow-up wording
+        self.assertTrue(detect_topic_shift(self.CTX, "anything", project_changed=True).shift)
+
+    def _two_turns(self, orch, second_prompt: str, **extra):
+        runner = orch.sim_runner
+        thread = orch.create_thread("demo", "t")
+        a = orch.post_message(thread["id"], {"simulate": True, "mode": "single", "prompt": self.CTX[0]})
+        orch.wait(a["message_id"], timeout=20)
+        b = orch.post_message(thread["id"], {"simulate": True, "mode": "single", "prompt": second_prompt, **extra})
+        orch.wait(b["message_id"], timeout=20)
+        return a, b, runner
+
+    def _prompt_seen(self, runner) -> str:
+        return [c.prompt for c in runner.calls if c.role != "synthesizer"][-1]
+
+    def test_new_topic_drops_history_and_flags_the_message(self) -> None:
+        runner = ScriptedRunner({p: (self.CTX[1], 0.0) for p in ORDER})
+        orch = make(runner)
+        runner.__dict__.setdefault("calls", [])
+        orch.sim_runner = runner
+        _, b, runner = self._two_turns(orch, "Plan a three day itinerary for Kyoto covering temples, food markets and gardens")
+        self.assertTrue(b.get("new_thread_suggested"))
+        self.assertNotIn("SQLite write ahead log", self._prompt_seen(runner))
+        self.assertTrue(orch.store.get_message(b["message_id"])["topic"]["fresh_context"])
+
+    def test_related_message_keeps_history(self) -> None:
+        runner = ScriptedRunner({p: (self.CTX[1], 0.0) for p in ORDER})
+        orch = make(runner)
+        orch.sim_runner = runner
+        _, b, runner = self._two_turns(orch, "Does the checkpoint block readers while the write ahead log is being merged into the database file?")
+        self.assertNotIn("new_thread_suggested", b)
+        self.assertIn("SQLite write ahead log", self._prompt_seen(runner))
+
+    def test_setting_off_and_keep_context_override(self) -> None:
+        off_prompt = "Plan a three day itinerary for Kyoto covering temples, food markets and gardens"
+        runner = ScriptedRunner({p: (self.CTX[1], 0.0) for p in ORDER})
+        off = make(runner, fresh_topic=lambda: False)
+        off.sim_runner = runner
+        _, b, runner = self._two_turns(off, off_prompt)
+        self.assertNotIn("new_thread_suggested", b)
+        self.assertIn("SQLite write ahead log", self._prompt_seen(runner))
+        runner2 = ScriptedRunner({p: (self.CTX[1], 0.0) for p in ORDER})
+        kept = make(runner2)
+        kept.sim_runner = runner2
+        _, b2, runner2 = self._two_turns(kept, off_prompt, keep_context=True)
+        self.assertNotIn("new_thread_suggested", b2)
+        self.assertIn("SQLite write ahead log", self._prompt_seen(runner2))
+
+    def test_check_topic_endpoint_payload(self) -> None:
+        runner = ScriptedRunner({p: (self.CTX[1], 0.0) for p in ORDER})
+        orch = make(runner)
+        thread = orch.create_thread("demo", "t")
+        a = orch.post_message(thread["id"], {"simulate": True, "mode": "single", "prompt": self.CTX[0]})
+        orch.wait(a["message_id"], timeout=20)
+        out = orch.check_topic(thread["id"], "Plan a three day itinerary for Kyoto covering temples, food markets and gardens")
+        self.assertTrue(out["shift"])
+        self.assertTrue(out["enabled"])
+
+
+class FreshChatApiTests(unittest.TestCase):
+    def test_setting_endpoint_and_http_flow(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from fastapi.testclient import TestClient
+        from nexus.api import create_app
+        with tempfile.TemporaryDirectory() as tmp:
+            client = TestClient(create_app(Path(tmp) / "n.sqlite3"))
+            self.assertTrue(client.get("/api/v1/settings").json()["settings"]["fresh_chat_per_topic"])
+            thread = client.post("/api/threads", json={"project_id": "demo", "title": "t"}).json()
+            first = client.post(f"/api/threads/{thread['id']}/messages", json={"simulate": True, "mode": "single", "prompt": "Explain how the SQLite write ahead log works and how checkpoints interact with readers"})
+            self.assertEqual(first.status_code, 202)
+            client.get(f"/api/threads/{thread['id']}/stream?message_id={first.json()['message_id']}")  # drain
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline and client.get(f"/api/threads/{thread['id']}").json()["messages"][-1]["status"] not in {"done", "failed"}:
+                time.sleep(0.05)
+            probe = client.post(f"/api/threads/{thread['id']}/topic-check", json={"prompt": "Plan a three day itinerary for Kyoto covering temples, food markets and gardens"})
+            self.assertEqual(probe.status_code, 200)
+            self.assertTrue(probe.json()["shift"])
+            self.assertEqual(client.post(f"/api/threads/{thread['id']}/topic-check", json={"prompt": "  "}).status_code, 422)
+            self.assertEqual(client.post("/api/threads/nope/topic-check", json={"prompt": "hello there general kenobi friend"}).status_code, 404)
+            self.assertEqual(client.put("/api/v1/settings", json={"fresh_chat_per_topic": False}).status_code, 200)
+            self.assertFalse(client.get("/api/v1/settings").json()["settings"]["fresh_chat_per_topic"])
+            off = client.post(f"/api/threads/{thread['id']}/topic-check", json={"prompt": "Plan a three day itinerary for Kyoto covering temples, food markets and gardens"}).json()
+            self.assertFalse(off["enabled"])

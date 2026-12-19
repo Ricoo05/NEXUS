@@ -60,6 +60,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "paid_api_fallback": False,
     "pause_all": False,
     "emergency_stop": False,
+    "fresh_chat_per_topic": True,
 }
 
 
@@ -274,6 +275,15 @@ class Store:
             )
             for k, v in DEFAULT_SETTINGS.items():
                 db.execute("INSERT OR IGNORE INTO settings (key, value_json) VALUES (?, ?)", (k, json.dumps(v)))
+            db.execute(
+                """CREATE TABLE IF NOT EXISTS provider_telemetry (
+                    provider TEXT PRIMARY KEY,
+                    runs REAL NOT NULL,
+                    ok REAL NOT NULL,
+                    avg_ms REAL NOT NULL,
+                    updated_at TEXT NOT NULL
+                )"""
+            )
 
             db.execute(
                 """CREATE TABLE IF NOT EXISTS workspace_roots (
@@ -1249,6 +1259,20 @@ class Store:
                 db.execute("INSERT OR REPLACE INTO settings (key, value_json) VALUES (?, ?)", (k, json.dumps(v)))
             db.commit()
         return self.get_settings()
+
+    # --- Observed provider telemetry (real run outcomes only; feeds adaptive routing, hedging and synthesizer choice) ---
+    def load_provider_telemetry(self) -> dict[str, dict[str, float]]:
+        with closing(self.connect()) as db:
+            rows = db.execute("SELECT provider, runs, ok, avg_ms FROM provider_telemetry").fetchall()
+        return {r["provider"]: {"runs": float(r["runs"]), "ok": float(r["ok"]), "avg_ms": float(r["avg_ms"])} for r in rows}
+
+    def save_provider_telemetry(self, provider: str, stats: dict[str, float]) -> None:
+        with closing(self.connect()) as db:
+            db.execute(
+                "INSERT OR REPLACE INTO provider_telemetry (provider, runs, ok, avg_ms, updated_at) VALUES (?, ?, ?, ?, ?)",
+                (provider, float(stats["runs"]), float(stats["ok"]), float(stats["avg_ms"]), self._thread_timestamp()),
+            )
+            db.commit()
 
     def audit(self, actor: str, action: str, target: str, detail: str) -> None:
         with closing(self.connect()) as db:
