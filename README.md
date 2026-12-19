@@ -16,7 +16,9 @@ The monitor binds only to `127.0.0.1:8765`; its `/api/v1/status` and
 `/api/v1/tasks` endpoints expose current state. The SQLite database is created
 in `~/.nexus/runtime/`. There are currently no task-creation, execution,
 scheduling, agent integration, review, or dashboard features. Both provider
-statuses remain unknown. Do not treat the monitor as an operational scheduler.
+statuses remain unknown. A deterministic dependency and path-overlap planner
+is included, but it is not connected to task submission or worker dispatch.
+Do not treat the monitor as an operational scheduler.
 
 Run the current checks with:
 
