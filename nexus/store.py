@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import closing
 from datetime import datetime, timezone
 import json
+import math
 from pathlib import Path
 import secrets
 import sqlite3
@@ -12,6 +13,10 @@ from typing import Any
 from .redaction import redact_text
 
 VALID_PROVIDERS = {"claude", "codex", "antigravity"}
+_SECRET_FIELDS = frozenset({
+    "password", "secret", "api_key", "access_token", "refresh_token", "authorization",
+    "openai_api_key", "anthropic_api_key", "gemini_api_key", "google_api_key", "codex_access_token",
+})
 VALID_ORIGINS = ("codex", "antigravity", "claude", "local")
 VALID_TASK_STATUSES = {"planned", "ready", "leased", "running", "review", "done", "blocked", "cancelled"}
 THREAD_MODES = {"council", "parallel_split", "failover", "single"}
@@ -342,6 +347,7 @@ class Store:
             db.commit()
 
     def connect(self) -> sqlite3.Connection:
+        # sqlite3 installs a 5000 ms busy_timeout on each new connection.
         db = sqlite3.connect(str(self.path), timeout=5)
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
@@ -392,7 +398,12 @@ class Store:
         if isinstance(value, list):
             return [cls._thread_json(item) for item in value]
         if isinstance(value, dict):
-            return {key: cls._thread_json(item) for key, item in value.items()}
+            # Bare values in structured fields do not include the "key=" prefix
+            # that redact_text looks for in free text.
+            return {
+                redact_text(str(key)): "[REDACTED]" if str(key).casefold() in _SECRET_FIELDS else cls._thread_json(item)
+                for key, item in value.items()
+            }
         return value
 
     def save_message(self, message: dict[str, Any]) -> None:
@@ -1254,6 +1265,8 @@ class Store:
         unknown = set(updates) - allowed
         if unknown:
             raise ValueError(f"unsupported settings: {sorted(unknown)}")
+        if "fresh_chat_per_topic" in updates and not isinstance(updates["fresh_chat_per_topic"], bool):
+            raise ValueError("fresh_chat_per_topic must be a boolean")
         with closing(self.connect()) as db:
             for k, v in updates.items():
                 db.execute("INSERT OR REPLACE INTO settings (key, value_json) VALUES (?, ?)", (k, json.dumps(v)))
@@ -1261,16 +1274,36 @@ class Store:
         return self.get_settings()
 
     # --- Observed provider telemetry (real run outcomes only; feeds adaptive routing, hedging and synthesizer choice) ---
+    @staticmethod
+    def _telemetry_values(provider: str, stats) -> tuple[float, float, float]:
+        if provider not in VALID_PROVIDERS:
+            raise ValueError("unknown telemetry provider")
+        values = stats["runs"], stats["ok"], stats["avg_ms"]
+        if any(type(v) not in (int, float) or not math.isfinite(v) or v < 0 for v in values):
+            raise ValueError("invalid telemetry values")
+        runs, ok, avg_ms = values
+        if ok > runs:
+            raise ValueError("successes exceed runs")
+        return float(runs), float(ok), float(avg_ms)
+
     def load_provider_telemetry(self) -> dict[str, dict[str, float]]:
         with closing(self.connect()) as db:
             rows = db.execute("SELECT provider, runs, ok, avg_ms FROM provider_telemetry").fetchall()
-        return {r["provider"]: {"runs": float(r["runs"]), "ok": float(r["ok"]), "avg_ms": float(r["avg_ms"])} for r in rows}
+        result = {}
+        for row in rows:
+            try:
+                runs, ok, avg_ms = self._telemetry_values(row["provider"], row)
+            except (ValueError, OverflowError):
+                continue  # One corrupt row must not erase healthy providers' timing history.
+            result[row["provider"]] = {"runs": runs, "ok": ok, "avg_ms": avg_ms}
+        return result
 
     def save_provider_telemetry(self, provider: str, stats: dict[str, float]) -> None:
+        runs, ok, avg_ms = self._telemetry_values(provider, stats)
         with closing(self.connect()) as db:
             db.execute(
                 "INSERT OR REPLACE INTO provider_telemetry (provider, runs, ok, avg_ms, updated_at) VALUES (?, ?, ?, ?, ?)",
-                (provider, float(stats["runs"]), float(stats["ok"]), float(stats["avg_ms"]), self._thread_timestamp()),
+                (provider, runs, ok, avg_ms, self._thread_timestamp()),
             )
             db.commit()
 

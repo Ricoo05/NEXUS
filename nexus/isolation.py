@@ -25,6 +25,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterable, Iterator
@@ -134,6 +135,7 @@ _PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x00020002
 _STARTF_USESTDHANDLES = 0x00000100
 _CREATE_NO_WINDOW = 0x08000000
 _CREATE_SUSPENDED = 0x00000004
+_JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION = 1
 _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
 _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
 _GENERIC_READ = 0x80000000
@@ -235,9 +237,50 @@ class _JOB_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
     ]
 
 
+class _JOB_BASIC_ACCOUNTING_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("cpu_times", ctypes.c_longlong * 4), ("page_faults", wintypes.DWORD),
+        ("total_processes", wintypes.DWORD), ("active_processes", wintypes.DWORD),
+        ("terminated_processes", wintypes.DWORD),
+    ]
+
+
+def _require_unpacked_worker(kernel32, process) -> None:
+    """Packaged worker descendants were observed outside the assigned job on Windows."""
+    kernel32.GetPackageFullName.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.UINT), wintypes.LPWSTR]
+    kernel32.GetPackageFullName.restype = wintypes.LONG
+    length = wintypes.UINT()
+    status = kernel32.GetPackageFullName(process, ctypes.byref(length), None)
+    if status in (0, 122):  # ERROR_SUCCESS or ERROR_INSUFFICIENT_BUFFER
+        raise PermissionError("packaged worker process tree cannot be verified")
+    if status != 15700:  # APPMODEL_ERROR_NO_PACKAGE
+        raise ctypes.WinError(status)
+
+
+def _drain_job(kernel32, job) -> None:
+    """Terminate descendants while we still own the job and verify no active members remain."""
+    kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel32.QueryInformationJobObject.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)
+    ]
+    if not kernel32.TerminateJobObject(job, 130):
+        raise ctypes.WinError(ctypes.get_last_error())
+    info = _JOB_BASIC_ACCOUNTING_INFORMATION()
+    deadline = time.monotonic() + 5
+    while True:
+        if not kernel32.QueryInformationJobObject(job, _JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION,
+                                                  ctypes.byref(info), ctypes.sizeof(info), None):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if not info.active_processes:
+            return
+        if time.monotonic() >= deadline:
+            raise TimeoutError("AppContainer job still has active processes")
+        time.sleep(0.01)
+
+
 @contextmanager
 def _worker_job(kernel32):
-    """Closing the job terminates every descendant of the suspended launch."""
+    """Drain the job on every exit, retaining kill-on-close as a fallback."""
     kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
     kernel32.CreateJobObjectW.restype = wintypes.HANDLE
     kernel32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
@@ -252,7 +295,10 @@ def _worker_job(kernel32):
         if not kernel32.SetInformationJobObject(job, _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
                                                 ctypes.byref(limits), ctypes.sizeof(limits)):
             raise ctypes.WinError(ctypes.get_last_error())
-        yield job
+        try:
+            yield job
+        finally:
+            _drain_job(kernel32, job)
     finally:
         kernel32.CloseHandle(job)
 
@@ -412,20 +458,20 @@ def is_safe_project_dir(path: Path, *, profile_root: Path | None = None) -> bool
 
 
 def revoke_acl(path: Path, appcontainer_sid: str) -> None:
-    """Remove an explicit ACE for appcontainer_sid from path (non-fatal cleanup)."""
+    """Do not report successful cleanup when Windows rejected the revocation."""
     _require_windows()
-    try:
-        target = str(path.resolve(strict=True))
-    except OSError:
-        return
+    _reject_indirect_path(path)
+    target = str(path.resolve(strict=True))
     subprocess.run(
         [_system_tool("icacls.exe"), target, "/remove:g", f"*{appcontainer_sid}"],
         stdin=subprocess.DEVNULL,
         timeout=30,
         text=True,
         capture_output=True,
-        check=False,
+        check=True,
     )
+    if appcontainer_sid in find_foreign_appcontainer_aces(path, []):
+        raise PermissionError("AppContainer access remains after revocation")
 
 
 @contextmanager
@@ -452,6 +498,12 @@ def scoped_project_acl(
     with _ACL_LOCK:
         count = _ACL_REFCOUNTS.get(key, 0)
         if count == 0:
+            # /grant:r replaces permissions. Never overwrite a parallel read
+            # grant with write access or silently take over a pre-existing ACE.
+            if any(other[:2] == key[:2] for other in _ACL_REFCOUNTS):
+                raise PermissionError("Conflicting AppContainer access mode")
+            if appcontainer_sid in find_foreign_appcontainer_aces(resolved, []):
+                raise PermissionError("AppContainer already has project access")
             res = subprocess.run(
                 [_system_tool("icacls.exe"), str(resolved), "/grant:r", f"*{appcontainer_sid}:{perm}"],
                 stdin=subprocess.DEVNULL,
@@ -722,6 +774,7 @@ def run_in_appcontainer(
                     failure = ctypes.get_last_error()
                     kernel32.TerminateProcess(pi.hProcess, 124)
                     raise ctypes.WinError(failure)
+                _require_unpacked_worker(kernel32, pi.hProcess)
                 if kernel32.ResumeThread(pi.hThread) == 0xFFFFFFFF:
                     raise ctypes.WinError(ctypes.get_last_error())
                 cancelled = False
