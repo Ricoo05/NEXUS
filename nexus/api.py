@@ -23,6 +23,7 @@ from .planning import normalized_path
 from .projects import ALL_PROJECTS_IDS, LEDGER_CATEGORIES, infer_origin, path_key, validate_root_path
 from .router import ROUTING_MODES, parse_provider_order
 from .store import VALID_PROVIDERS, utc_now
+from .plugins import PluginError
 from .apiauth import ApiAuth, TokenAuth, install_auth_routes
 from .localguard import LocalGuard
 from .worktrees import inspect_repository
@@ -266,6 +267,7 @@ def create_app(
         def auth_status_open() -> dict[str, Any]:
             return {"auth_required": False, "authenticated": True}
     app.state.api_auth = api_auth
+    app.state.coordinator = coordinator
     from .exams import register_exam_routes
     register_exam_routes(app, coordinator.store)
 
@@ -640,6 +642,56 @@ def create_app(
     def probe_model_flags() -> dict[str, Any]:
         """Zero-token: runs `<cli> --help` for each installed provider CLI to confirm the model/effort flags exist."""
         return {"probed": coordinator.probe_cli_flags(), "models": coordinator.models_payload()}
+
+    _PLUGIN_STATUS = {"unknown_tool": 404, "unknown_call": 404, "invalid_arguments": 422, "approval_required": 409, "not_runnable": 409,
+                      "denied": 403, "server_blocked": 403, "too_many_pending": 429, "timeout": 504}
+
+    def _plugin_error(exc: PluginError) -> JSONResponse:
+        return JSONResponse({"error": exc.code, "detail": str(exc)}, status_code=_PLUGIN_STATUS.get(exc.code, 502))
+
+    @app.get("/api/plugins")
+    def plugins_catalog() -> dict[str, Any]:
+        return {"schema_version": 1, **coordinator.plugins.catalog()}
+
+    @app.post("/api/plugins/rescan")
+    def plugins_rescan() -> dict[str, Any]:
+        """Re-read the provider configs. Starts no server."""
+        coordinator.plugins.rescan()
+        return {"schema_version": 1, **coordinator.plugins.catalog()}
+
+    @app.post("/api/plugins/refresh")
+    def plugins_refresh(body: dict[str, Any] = Body(default_factory=dict)):
+        """Start the named server (or every runnable one) just long enough to list its tools."""
+        server = body.get("server")
+        if server is not None and not isinstance(server, str):
+            return JSONResponse({"error": "invalid_request", "detail": "server must be a string"}, status_code=422)
+        try:
+            coordinator.store.audit("operator", "plugin.refresh", server or "*", "listing tools")
+            out = coordinator.plugins.refresh(server)
+        except (PluginError, KeyError) as exc:
+            return _plugin_error(exc) if isinstance(exc, PluginError) else JSONResponse({"error": "unknown_server"}, status_code=404)
+        return {"schema_version": 1, **out, **coordinator.plugins.catalog()}
+
+    @app.post("/api/plugins/calls", status_code=202)
+    def plugins_request_call(body: dict[str, Any] = Body(...)):
+        tool, args = body.get("tool"), body.get("args", {})
+        if not isinstance(tool, str):
+            return JSONResponse({"error": "invalid_request", "detail": "tool must be a string"}, status_code=422)
+        try:
+            return coordinator.plugins.request(tool, args, "operator")  # the requester is always the authenticated operator here
+        except PluginError as exc:
+            return _plugin_error(exc)
+
+    @app.get("/api/plugins/calls")
+    def plugins_calls() -> dict[str, Any]:
+        return {"schema_version": 1, "calls": coordinator.plugins.calls()}
+
+    @app.post("/api/plugins/calls/{call_id}/run")
+    def plugins_run_call(call_id: str):
+        try:
+            return coordinator.plugins.run(call_id)
+        except PluginError as exc:
+            return _plugin_error(exc)
 
     @app.post("/api/threads", status_code=201)
     def create_thread(body: dict[str, Any] = Body(default_factory=dict)):

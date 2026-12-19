@@ -4,12 +4,14 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+import json
 import secrets
 import threading
 from typing import Any
 
 from .adapters import AntigravityAdapter, ClaudeAdapter, CodexAdapter, SimulatedAdapter
 from . import model_catalog
+from .plugins import PluginBroker, discover_servers
 from .council import CliRunner, Gate, Launcher, Orchestrator, SimulatedRunner, ThreadStore
 from .events_parser import parse_provider_stream
 from .failover import FailoverController
@@ -68,6 +70,7 @@ class Coordinator:
         self.startup_complete: bool = False
         self._launcher: Launcher | None = None
         self._orchestrator: Orchestrator | None = None
+        self._plugins: PluginBroker | None = None
 
     @property
     def provider_order(self) -> tuple[str, ...]:
@@ -279,6 +282,22 @@ class Coordinator:
             return ""
 
     @property
+    def plugins(self) -> PluginBroker:
+        """One catalog of every MCP server the three provider CLIs have configured. Reading configs starts nothing."""
+        if self._plugins is None:
+            config = self.store.path.parent / "plugins.json"
+            try:
+                raw = json.loads(config.read_text(encoding="utf-8")) if config.exists() else {}
+            except (OSError, ValueError):
+                raw = {}
+            auto = raw.get("auto_approve", []) if isinstance(raw, dict) else []
+            self._plugins = PluginBroker(
+                self.store, discover=lambda: discover_servers(nexus_config=config),
+                auto_approve=[a for a in auto if isinstance(a, str)],
+            )
+        return self._plugins
+
+    @property
     def orchestrator(self) -> Orchestrator:
         if self._orchestrator is None:
             live = CliRunner(self.adapters, self._launcher, flag_support=self.flag_support) if self._launcher is not None else None
@@ -295,6 +314,7 @@ class Coordinator:
                 telemetry_load=self.store.load_provider_telemetry,
                 telemetry_save=self.store.save_provider_telemetry,
                 fresh_topic=lambda: bool(self.store.get_settings().get("fresh_chat_per_topic", True)),
+                tools=lambda: self.plugins,
             )
         return self._orchestrator
 

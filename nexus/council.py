@@ -496,6 +496,7 @@ class Orchestrator:
         telemetry_load: Callable[[], Mapping[str, Mapping[str, float]]] | None = None,
         telemetry_save: Callable[[str, dict[str, float]], None] | None = None,
         fresh_topic: Callable[[], bool] = lambda: True,
+        tools: Callable[[], Any] | None = None,
     ):
         self.store = store
         self.live_runner = live_runner
@@ -523,6 +524,7 @@ class Orchestrator:
         self._cleanup_failures: dict[str, list[dict[str, str]]] = {}  # message id -> failures seen while it ran
         self._cut_errors: dict[str, list[str]] = {}
         self.fresh_topic = fresh_topic
+        self._tools = tools  # plugin broker accessor: workers only ever ask for tools, the coordinator runs them after approval
         if telemetry_load is not None:
             try:  # persisted history survives restarts; a corrupt or missing table must never block startup
                 for provider, v in telemetry_load().items():
@@ -745,6 +747,10 @@ class Orchestrator:
             runner = self.sim_runner if message["simulated"] else self.live_runner
             assert runner is not None
             self._execute(message, history, runner)
+            try:
+                self._collect_tool_requests(message)
+            except Exception:  # noqa: BLE001
+                pass
         except DispatchUnavailable as exc:
             self._emit(message, "error", code="dispatch_unavailable", msg=exc.reason)
             message["status"] = "failed"
@@ -778,6 +784,57 @@ class Orchestrator:
                     done.set()
 
     JOIN_CUT_TIMEOUT_S = 10.0
+
+    def _broker(self) -> Any:
+        try:
+            return self._tools() if self._tools else None
+        except Exception:  # noqa: BLE001 - plugins are optional; they must never break a run
+            return None
+
+    def _tool_prompt(self, message: Mapping[str, Any]) -> str:
+        broker = self._broker()
+        if broker is None or message.get("simulated"):
+            return ""
+        try:
+            return broker.prompt_block()
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def _collect_tool_requests(self, message: dict[str, Any]) -> None:
+        """Turn tool requests found in model answers into pending operator approvals. Nothing runs here."""
+        broker = self._broker()
+        if broker is None or message.get("simulated"):
+            return
+        from .plugins import MAX_REQUESTS_PER_MESSAGE, PluginError, extract_tool_requests
+
+        sources: list[tuple[str, str]] = []
+        synth = message.get("synthesis") or {}
+        if synth.get("text"):
+            sources.append((str(synth.get("provider") or "council"), str(synth["text"])))
+        for name, agent in (message.get("agents") or {}).items():
+            if agent.get("status") == "ok" and agent.get("text"):
+                sources.append((re.sub(r"[^A-Za-z0-9_.-]", "", str(name))[:40] or "council", str(agent["text"])))
+        seen: set[str] = set()
+        results: list[dict[str, Any]] = []
+        for who, text in sources:
+            for req in extract_tool_requests(text):
+                key = json.dumps([req["tool"], req["args"]], sort_keys=True, default=str)
+                if key in seen:
+                    continue
+                seen.add(key)
+                if len(results) >= MAX_REQUESTS_PER_MESSAGE:
+                    break
+                try:
+                    call = broker.request(req["tool"], req["args"], who)
+                    results.append({"call_id": call["id"], "tool": call["tool"], "approval_id": call["approval_id"], "state": call["state"], "requested_by": who})
+                    self._emit(message, "tool_requested", call_id=call["id"], tool=call["tool"], approval_id=call["approval_id"], requested_by=who)
+                except PluginError as exc:
+                    results.append({"tool": str(req["tool"])[:80], "state": "rejected", "code": exc.code, "requested_by": who})
+                    self._emit(message, "tool_request_rejected", tool=str(req["tool"])[:80], code=exc.code, requested_by=who)
+                except Exception:  # noqa: BLE001 - plugins are optional: a broker fault must never fail the answer
+                    results.append({"tool": str(req["tool"])[:80], "state": "rejected", "code": "plugin_error", "requested_by": who})
+        if results:
+            message["tool_requests"] = results
     # A runner reports a failed teardown by raising (isolation raises PermissionError / TimeoutError / WinError) or by returning one of these codes.
     CLEANUP_ERROR_CODES = frozenset({"cleanup_failed", "teardown_failed", "acl_cleanup_failed", "acl_revoke_failed"})
 
@@ -986,7 +1043,7 @@ class Orchestrator:
                     self._ctx_cache[pid] = (time.monotonic(), context)
                 except Exception:  # noqa: BLE001 - context is advisory
                     context = ""
-        base = compose_prompt(history, context, message["prompt"])
+        base = compose_prompt(history, context, message["prompt"], extra=self._tool_prompt(message))
         chain = self._chain(message)
         if not chain:
             self._emit(message, "error", code="no_eligible_providers", msg="no enabled provider is currently eligible")
