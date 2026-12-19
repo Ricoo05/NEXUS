@@ -40,7 +40,7 @@ def classify_claude_auth(exit_code: int, stdout: str) -> tuple[str, dict[str, An
     method = data.get("authMethod")
     if exit_code != 0 or method == "none" or data.get("loggedIn") is False:
         return "signed_out", details
-    if method == CLAUDE_SUBSCRIPTION_AUTH_METHOD:
+    if method == CLAUDE_SUBSCRIPTION_AUTH_METHOD and data.get("loggedIn") is True:
         return "signed_in", details
     # Logged in, but not through the subscription (api_key, api_key_helper, oauth_token,
     # third_party, or an unknown/missing value): never accepted, since it may bill an API account.

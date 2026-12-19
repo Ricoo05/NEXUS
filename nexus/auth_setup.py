@@ -207,6 +207,7 @@ def probe_isolated_auth(
             res = run_in_appcontainer(
                 [str(exe_path), *status_args],
                 profile_dir,
+                block_children=True,
                 profile_name=profile_name,
                 ac_sid=ac_sid,
                 sid_str=sid_str,

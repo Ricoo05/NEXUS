@@ -61,11 +61,20 @@ class UnifiedIntegrationTests(unittest.TestCase):
                 self.assertFalse(coord.dispatch_ready)
                 self.assertIsNone(coord._launcher)
 
-            with mock.patch("nexus.isolation.verify_appcontainer_boundary", return_value={"ok": True}):
+            with mock.patch("nexus.isolation.verify_appcontainer_boundary", return_value={"ok": True, "child_spawn_denied": True}) as probe:
+                self.assertFalse(coord.enable_live_dispatch_if_verified()["ok"])
+                probe.assert_not_called()
+                coord.auth_reports = {p: dict(provider=p, profile_name="nexus.auth." + p, authentication="signed_in",
+                                              exit_code=0, paid_api_env_stripped=True, credentials_copied=False,
+                                              timed_out=False) for p in coord.adapters}
                 report = coord.enable_live_dispatch_if_verified()
+                self.assertEqual({call.kwargs["provider"] for call in probe.call_args_list}, set(coord.adapters))
                 self.assertTrue(report["ok"])
                 self.assertTrue(coord.dispatch_ready)
                 self.assertIsNotNone(coord._launcher)
+                probe.return_value = {"ok": True}
+                self.assertFalse(coord.enable_live_dispatch_if_verified()["ok"])
+                self.assertFalse(coord.dispatch_ready)
 
     def test_agy_stream_json_and_effort_encoded_flags(self) -> None:
         from nexus.council import extract_stream_text

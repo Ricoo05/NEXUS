@@ -229,8 +229,8 @@ def create_app(
                     f_flags = pool.submit(coordinator.probe_cli_flags)
                     f_auth = pool.submit(coordinator.run_auth_checks)
                     f_flags.result()
-                    coordinator.enable_live_dispatch_if_verified()
                     f_auth.result()
+                    coordinator.enable_live_dispatch_if_verified()
             except Exception:  # noqa: BLE001 - fail closed without killing server
                 coordinator.isolation_verified_for_auth = False
             finally:
@@ -249,6 +249,8 @@ def create_app(
         allow_headers=["Content-Type", "Last-Event-ID"],
     )
     app.add_middleware(LocalGuard)  # outermost: reject foreign Host / cross-site Origin / oversized bodies before routing
+    from .exams import register_exam_routes
+    register_exam_routes(app, coordinator.store)
 
     @app.get("/health")
     def health() -> dict[str, Any]:
@@ -828,7 +830,7 @@ def create_app(
     @app.get("/api/v1/isolation/status")
     def isolation_status(run_probe: bool = Query(default=False)) -> dict[str, Any]:
         if not run_probe:
-            all_signed_in = bool(coordinator.auth_reports) and all(
+            all_signed_in = set(coordinator.auth_reports) == set(coordinator.adapters) and all(
                 r.get("authentication") == "signed_in" for r in coordinator.auth_reports.values()
             )
             return {
