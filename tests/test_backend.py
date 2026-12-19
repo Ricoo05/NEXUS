@@ -1,0 +1,62 @@
+import json
+from pathlib import Path
+import socket
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from contextlib import closing
+from urllib.error import HTTPError
+from urllib.request import urlopen
+
+from nexus.store import Store
+
+
+class BackendTests(unittest.TestCase):
+    def test_store_wal_and_real_records(self):
+        with tempfile.TemporaryDirectory() as d:
+            dbpath = Path(d) / "state.sqlite"
+            store = Store(dbpath)
+            self.assertEqual(store.list_tasks(), [])
+            with closing(sqlite3.connect(dbpath)) as db:
+                self.assertEqual(db.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+                db.execute("INSERT INTO tasks VALUES (?, ?, ?, ?, ?)",
+                           ("task-1", "codex", "Test", "planned", '["dep-1"]'))
+                db.commit()
+            self.assertEqual(store.list_tasks()[0]["dependencies"], ["dep-1"])
+
+    def test_live_read_only_api(self):
+        with tempfile.TemporaryDirectory() as d:
+            with socket.socket() as sock:
+                sock.bind(("127.0.0.1", 0))
+                port = sock.getsockname()[1]
+            script = ("from pathlib import Path; import uvicorn; from nexus.api import create_app; "
+                      "uvicorn.run(create_app(Path(sys.argv[1])), host='127.0.0.1', port=int(sys.argv[2]), log_level='error')")
+            process = subprocess.Popen([sys.executable, "-c", "import sys; " + script, str(Path(d) / 'db'), str(port)])
+            try:
+                for _ in range(50):
+                    try:
+                        with urlopen(f"http://127.0.0.1:{port}/api/v1/status", timeout=1) as response:
+                            status = json.load(response)
+                        break
+                    except OSError:
+                        time.sleep(.1)
+                else:
+                    self.fail("API did not start")
+                self.assertFalse(status["dispatch_ready"])
+                self.assertEqual(status["dispatch_reason"], "isolation_unavailable")
+                self.assertTrue(all(p["quota"] == "unknown" for p in status["providers"]))
+                with urlopen(f"http://127.0.0.1:{port}/api/v1/tasks") as response:
+                    self.assertEqual(json.load(response)["tasks"], [])
+                with self.assertRaises(HTTPError) as error:
+                    urlopen(f"http://127.0.0.1:{port}/api/v1/dispatch")
+                self.assertEqual(error.exception.code, 404)
+            finally:
+                process.terminate()
+                process.wait(timeout=5)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=75,<81"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nexus-orchestrator"
+version = "0.1.0"
+description = "Local, fail-closed cross-provider orchestration"
+requires-python = ">=3.11"
+dependencies = ["fastapi==0.115.12", "uvicorn==0.34.2"]
+
+[project.scripts]
+nexus = "nexus.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["nexus*"]
