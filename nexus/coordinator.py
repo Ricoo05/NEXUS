@@ -40,6 +40,7 @@ class Coordinator:
         self.isolation_verified_for_auth = isolation_verified_for_auth
         self.simulated_adapters = simulated_adapters or {}
         self._explicit_provider_order = provider_order
+        self.auth_reports: dict[str, dict[str, Any]] = {}
         self.claude_adapter = ClaudeAdapter(profile_root=profile_root)
         self.codex_adapter = CodexAdapter()
         self.antigravity_adapter = AntigravityAdapter(local_tools=local_tools)
@@ -56,6 +57,36 @@ class Coordinator:
         return resolve_provider_order(
             self._explicit_provider_order, settings_value=self.store.get_settings().get("provider_order")
         )
+
+    _AUTH_REPORT_FIELDS = (
+        "provider", "profile_name", "appcontainer_sid", "profile_dir", "exit_code", "timed_out",
+        "authentication", "credentials_copied", "paid_api_env_stripped", "installed",
+        "config_directory", "login_expires_at", "auth_method",
+    )
+
+    def run_auth_checks(self) -> dict[str, dict[str, Any]]:
+        """Zero-token `auth_setup --check` for every provider inside its isolated AppContainer profile.
+
+        Only whitelisted, non-secret report fields are kept; failures are recorded as `unknown`.
+        """
+        from .auth_setup import probe_isolated_auth  # local import: pulls in the Windows isolation layer
+        from .redaction import redact_text
+
+        reports: dict[str, dict[str, Any]] = {}
+        for pid in self.provider_order:
+            try:
+                raw = probe_isolated_auth(pid, local_tools=self.local_tools)
+            except Exception as exc:  # AppContainer is Windows-only; never crash the API on a failed probe
+                raw = {"provider": pid, "authentication": "unknown", "credentials_copied": False,
+                       "error": f"{type(exc).__name__}: {exc}"}
+            report = {k: raw[k] for k in self._AUTH_REPORT_FIELDS if k in raw}
+            err = raw.get("error") or raw.get("launch_error")
+            if err:
+                report["error"] = redact_text(str(err))[:300]
+            report["checked_at"] = utc_now()
+            reports[pid] = report
+        self.auth_reports = reports
+        return reports
 
     def eligible_provider_ids(self) -> list[str]:
         now = utc_now()

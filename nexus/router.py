@@ -16,6 +16,7 @@ DEFAULT_PROVIDER_ORDER = ("claude", "antigravity", "codex")
 PROVIDER_ORDER_ENV_VAR = "NEXUS_PROVIDER_ORDER"
 
 _BASE_ROUTING_MODES = {
+    "failover_chain",
     "autonomous",
     "automatic",
     "balanced",
@@ -136,6 +137,8 @@ def select_provider(
     def least_busy(candidates: list[str]) -> str:
         return min(candidates, key=lambda pid: (counts.get(pid, 0), rank[pid]))
 
+    if mode == "failover_chain":
+        return RoutingDecision(eligible[0], f"failover_chain selected first eligible provider in order ({eligible[0]})")
     if mode == "max_throughput":
         pick = least_busy(eligible)
         return RoutingDecision(pick, f"max_throughput selected less-busy provider ({pick})")

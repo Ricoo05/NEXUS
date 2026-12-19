@@ -230,6 +230,50 @@ class FailoverController:
                 )
         return changes
 
+    def simulate_outage(self, provider_id: str, *, state: str = "quota_exhausted") -> dict[str, Any]:
+        """Read-only what-if: where would tasks and roles go if `provider_id` went down? Mutates nothing."""
+        if provider_id not in {p["id"] for p in self.store.list_providers()}:
+            raise ValueError("unknown provider")
+        now = utc_now()
+        mode = str(self.store.get_settings().get("routing_mode", "autonomous"))
+        order = self.provider_order
+        hypothetical = [dict(p, state=state) if p["id"] == provider_id else dict(p) for p in self.store.list_providers()]
+        eligible_ids = [p["id"] for p in sorted(hypothetical, key=lambda p: order.index(p["id"]) if p["id"] in order else len(order))
+                        if self.is_provider_eligible(p, now)]
+        task_plan: list[dict[str, Any]] = []
+        for task in self.store.list_tasks():
+            if task["provider"] != provider_id or task["status"] not in {"planned", "ready", "leased", "running"}:
+                continue
+            alt = select_provider(task["objective"], hypothetical, mode=mode, now_iso=now, order=order)
+            target = alt.provider if alt and alt.provider != provider_id else None
+            task_plan.append({
+                "task_id": task["id"],
+                "status": task["status"],
+                "outcome": "transfer" if target else "paused_no_provider",
+                "target_provider": target,
+                "reason": alt.reason if alt and target else "no other eligible provider",
+            })
+        role_plan: list[dict[str, Any]] = []
+        for role in self.store.list_roles():
+            current = role["provider"]
+            if current in eligible_ids:
+                continue
+            prefs = ROLE_PREFERENCES.get(role["role"], ())
+            target = next((p for p in prefs if p in eligible_ids), eligible_ids[0] if eligible_ids else None)
+            if target != current:
+                role_plan.append({"role": role["role"], "from": current, "to": target})
+        return {
+            "dry_run": True,
+            "mutations": 0,
+            "provider_id": provider_id,
+            "assumed_state": state,
+            "routing_mode": mode,
+            "failover_order": list(order),
+            "eligible_after": eligible_ids,
+            "task_plan": task_plan,
+            "role_plan": role_plan,
+        }
+
     def create_handoff_package(
         self,
         task: dict[str, Any],

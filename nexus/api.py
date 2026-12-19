@@ -113,6 +113,11 @@ class ManualTransferRequest(BaseModel):
     reason: str = Field(default="manual failover transfer", max_length=300)
 
 
+class DryRunRequest(BaseModel):
+    provider_id: str
+    state: str = Field(default="quota_exhausted")
+
+
 class OutageReportRequest(BaseModel):
     provider_id: str
     state: str = Field(default="quota_exhausted")
@@ -279,6 +284,17 @@ def create_app(
     def list_providers(refresh: bool = Query(default=False)) -> dict[str, Any]:
         providers = coordinator.refresh_providers() if refresh else coordinator.store.list_providers()
         return {"schema_version": 1, "providers": providers}
+
+    @app.get("/api/v1/providers/auth-reports")
+    def auth_reports() -> dict[str, Any]:
+        return {"schema_version": 1, "reports": coordinator.auth_reports}
+
+    @app.post("/api/v1/providers/auth-check")
+    def auth_check() -> dict[str, Any]:
+        """Zero-token status check for all three providers inside their isolated profiles."""
+        reports = coordinator.run_auth_checks()
+        coordinator.store.audit("operator", "providers.auth_check", "all", json.dumps({k: v.get("authentication") for k, v in reports.items()}))
+        return {"schema_version": 1, "reports": reports}
 
     @app.post("/api/v1/providers/{provider_id}/pause")
     def pause_provider(provider_id: str) -> dict[str, Any]:
@@ -507,6 +523,15 @@ def create_app(
             raise HTTPException(status_code=404, detail="task not found") from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/v1/failover/dry-run")
+    def failover_dry_run(body: DryRunRequest) -> dict[str, Any]:
+        """Read-only what-if for an outage; never mutates providers, tasks, or roles."""
+        if body.provider_id not in VALID_PROVIDERS:
+            raise HTTPException(status_code=400, detail="invalid provider_id")
+        if body.state not in {"quota_exhausted", "rate_limited", "auth_required", "offline", "permission_blocked"}:
+            raise HTTPException(status_code=400, detail="invalid state")
+        return {"schema_version": 1, **failover.simulate_outage(body.provider_id, state=body.state)}
 
     @app.post("/api/v1/failover/report-outage")
     def report_outage(body: OutageReportRequest) -> dict[str, Any]:
