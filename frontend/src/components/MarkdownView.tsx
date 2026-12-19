@@ -53,8 +53,8 @@ function CodeBlock({ code, lang }: { code: string; lang: string }) {
     }
   };
   return (
-    <div className="my-3 overflow-hidden rounded-lg border border-[#262932] bg-[#101216]">
-      <div className="flex items-center justify-between border-b border-[#20232B] bg-[#15181E] px-3 py-1.5">
+    <div className="my-3 overflow-hidden rounded-lg border border-nx-line2 bg-nx-panel">
+      <div className="flex items-center justify-between border-b border-nx-line bg-nx-raised px-3 py-1.5">
         <span className="font-mono text-[11px] text-zinc-400">{lang || 'text'}</span>
         <button
           type="button"
@@ -166,7 +166,7 @@ export function MarkdownView({ content }: { content: string }) {
         i++;
       }
       blocks.push(
-        <blockquote key={`q-${k++}`} className="my-2 border-l-2 border-[#323642] pl-3.5 text-[13.5px] leading-relaxed text-zinc-400">
+        <blockquote key={`q-${k++}`} className="my-2 border-l-2 border-nx-line3 pl-3.5 text-[13.5px] leading-relaxed text-zinc-400">
           {renderInline(qLines.join(' '))}
         </blockquote>
       );

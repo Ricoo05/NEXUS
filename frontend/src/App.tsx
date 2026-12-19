@@ -463,7 +463,7 @@ export function App() {
   };
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-[#0E0F12] text-zinc-100">
+    <div className="flex h-screen w-screen overflow-hidden bg-transparent text-zinc-100">
       {/* Left Collapsible Sidebar */}
       <Sidebar
         collapsed={sidebarCollapsed}
@@ -498,7 +498,7 @@ export function App() {
       {/* Main Center Column */}
       <div className="flex min-w-0 flex-1 flex-col">
         {/* Quiet 44px Header */}
-        <header className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-[#1B1E26] px-3">
+        <header className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-white/[0.06] px-4">
           <div className="flex min-w-0 items-center gap-2">
             {sidebarCollapsed && (
               <button
@@ -514,7 +514,7 @@ export function App() {
             <span className="truncate text-[13px] font-medium text-zinc-200">
               {activeThread?.title ?? 'New Thread'}
             </span>
-            <span className="hidden shrink-0 rounded-full border border-[#262932] bg-[#15171D] px-2 py-0.5 font-mono text-[10.5px] text-zinc-400 sm:inline">
+            <span className="hidden shrink-0 rounded-full border border-nx-line2 bg-nx-raised px-2 py-0.5 font-mono text-[10.5px] text-zinc-400 sm:inline">
               @{activeProjectName}
             </span>
           </div>
@@ -534,7 +534,7 @@ export function App() {
               onClick={() => setPaletteOpen(true)}
               title="Command palette (Ctrl+K)"
               aria-label="Open command palette"
-              className="inline-flex items-center gap-1.5 rounded-md border border-[#252832] bg-[#15171D] px-2 py-1 text-[11px] text-zinc-400 transition-colors hover:border-[#343846] hover:text-zinc-200"
+              className="inline-flex items-center gap-1.5 rounded-md border border-nx-line2 bg-nx-raised px-2 py-1 text-[11px] text-zinc-400 transition-colors hover:border-nx-line3 hover:text-zinc-200"
             >
               <Search className="h-3 w-3" />
               <span className="hidden sm:inline">Ctrl+K</span>
@@ -560,7 +560,7 @@ export function App() {
               className={`flex w-full items-center justify-between gap-2 rounded-lg border px-3 py-1.5 text-xs ${
                 toast.kind === 'error'
                   ? 'border-red-500/30 bg-red-500/10 text-red-200'
-                  : 'border-[#282B36] bg-[#16181E] text-zinc-300'
+                  : 'border-nx-line2 bg-nx-raised text-zinc-300'
               }`}
             >
               <span className="truncate">{toast.text}</span>

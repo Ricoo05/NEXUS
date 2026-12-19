@@ -105,15 +105,17 @@ export function Sidebar({
   return (
     <aside
       aria-label="NEXUS sidebar"
-      className="flex h-full w-[260px] shrink-0 flex-col border-r border-[#20232C] bg-[#121418] select-none"
+      className="flex h-full w-[260px] shrink-0 flex-col border-r border-white/[0.06] bg-[rgb(8_9_14/0.62)] backdrop-blur-xl select-none"
     >
       {/* Brand + Collapse */}
       <div className="flex h-11 shrink-0 items-center justify-between px-3">
         <div className="flex items-center gap-2">
-          <span className="flex h-5 w-5 items-center justify-center rounded-md bg-[#1C2029] ring-1 ring-white/10">
-            <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+          <span className="nx-mark" aria-hidden="true">
+            <i />
+            <i />
+            <i />
           </span>
-          <span className="text-[13px] font-semibold tracking-wide text-zinc-100">NEXUS</span>
+          <span className="nx-wordmark">NEXUS</span>
         </div>
         <button
           type="button"
@@ -131,7 +133,7 @@ export function Sidebar({
         <button
           type="button"
           onClick={onNewThread}
-          className="flex w-full items-center gap-2 rounded-lg border border-[#2A2E38] bg-[#191C22] px-3 py-2 text-[13px] font-medium text-zinc-100 transition-colors hover:border-[#3A3F4D] hover:bg-[#1F232B]"
+          className="nx-glass flex w-full items-center gap-2 rounded-xl px-3 py-2.5 text-[13px] font-medium text-zinc-100 transition-all duration-200 hover:border-white/[0.16] hover:bg-white/[0.06]"
         >
           <Plus className="h-4 w-4 text-zinc-300" />
           New Thread
@@ -171,7 +173,7 @@ export function Sidebar({
             </div>
           </div>
 
-          <label className="mb-1.5 flex items-center gap-1.5 rounded-md border border-[#22252F] bg-[#0E1014] px-2 py-1 focus-within:border-[#3A3F4D]">
+          <label className="mb-1.5 flex items-center gap-1.5 rounded-md border border-nx-line2 bg-nx-sunk px-2 py-1 focus-within:border-nx-line3">
             <Search className="h-3.5 w-3.5 shrink-0 text-zinc-500" />
             <input
               aria-label="Search projects"
@@ -204,9 +206,9 @@ export function Sidebar({
                   <button
                     type="button"
                     onClick={() => onSelectProject(p.project_id)}
-                    className={`group flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[12.5px] transition-colors ${
+                    className={`group flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[12.5px] transition-colors ${
                       active
-                        ? 'bg-white/[0.08] font-medium text-zinc-100'
+                        ? 'nx-active font-medium text-zinc-100'
                         : 'text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200'
                     }`}
                   >
@@ -258,9 +260,9 @@ export function Sidebar({
                             <button
                               type="button"
                               onClick={() => onSelectThread(t.id)}
-                              className={`flex min-w-0 flex-1 items-center gap-2 rounded-md px-2 py-1.5 pr-7 text-left text-[12.5px] transition-colors ${
+                              className={`flex min-w-0 flex-1 items-center gap-2 rounded-lg px-2.5 py-1.5 pr-7 text-left text-[12.5px] transition-colors ${
                                 active
-                                  ? 'bg-white/[0.08] font-medium text-zinc-100'
+                                  ? 'nx-active font-medium text-zinc-100'
                                   : 'text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200'
                               }`}
                             >
@@ -290,12 +292,12 @@ export function Sidebar({
       </div>
 
       {/* Quiet Bottom Health Pill */}
-      <div className="shrink-0 border-t border-[#1D2028] p-2">
+      <div className="shrink-0 border-t border-nx-line p-2">
         <button
           type="button"
           onClick={onOpenStatusDrawer}
           aria-label="Open system and failover status"
-          className="flex w-full items-center justify-between rounded-lg border border-transparent px-2.5 py-2 text-[11.5px] text-zinc-400 transition-colors hover:border-[#262932] hover:bg-white/[0.04] hover:text-zinc-100"
+          className="flex w-full items-center justify-between rounded-lg border border-transparent px-2.5 py-2 text-[11.5px] text-zinc-400 transition-colors hover:border-nx-line2 hover:bg-white/[0.04] hover:text-zinc-100"
         >
           <span className="flex items-center gap-3">
             {PROVIDER_IDS.map((id) => (

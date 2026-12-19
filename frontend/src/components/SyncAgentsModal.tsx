@@ -38,9 +38,9 @@ export function SyncAgentsModal({ project, onClose, onSync }: Props) {
         role="dialog"
         aria-modal="true"
         aria-label="Sync AGENTS.md"
-        className="w-full max-w-lg rounded-xl border border-[#262932] bg-[#14161B] shadow-2xl"
+        className="w-full max-w-lg rounded-xl border border-nx-line2 bg-nx-panel shadow-2xl"
       >
-        <div className="flex items-center justify-between border-b border-[#22252E] px-5 py-3.5">
+        <div className="flex items-center justify-between border-b border-nx-line2 px-5 py-3.5">
           <div className="flex items-center gap-2 text-sm font-medium text-zinc-100">
             <FileCheck2 className="h-4 w-4 text-sky-400" />
             Sync Shared Context
@@ -59,7 +59,7 @@ export function SyncAgentsModal({ project, onClose, onSync }: Props) {
           <p className="leading-relaxed text-zinc-400">
             Opt-in sync for <span className="font-medium text-zinc-100">{project.name}</span>. Preview writes no files; apply updates shared <code className="rounded bg-white/[0.06] px-1 py-0.5 font-mono text-[11px]">AGENTS.md</code> / <code className="rounded bg-white/[0.06] px-1 py-0.5 font-mono text-[11px]">CLAUDE.md</code> context safely.
           </p>
-          <div className="truncate rounded-md border border-[#232630] bg-[#0F1115] px-3 py-2 font-mono text-[11px] text-zinc-400">
+          <div className="truncate rounded-md border border-nx-line2 bg-nx-panel px-3 py-2 font-mono text-[11px] text-zinc-400">
             {project.root_path}
           </div>
 
@@ -68,7 +68,7 @@ export function SyncAgentsModal({ project, onClose, onSync }: Props) {
           )}
 
           {preview && (
-            <div className="space-y-1.5 rounded-lg border border-[#232630] bg-[#0F1115] p-3">
+            <div className="space-y-1.5 rounded-lg border border-nx-line2 bg-nx-panel p-3">
               <div className="flex items-center justify-between text-[11px] font-medium text-zinc-300">
                 <span>{preview.dry_run ? 'Dry-run preview' : 'Applied'}</span>
                 <span className="font-mono text-zinc-500">{preview.changed.length} changed</span>
@@ -92,7 +92,7 @@ export function SyncAgentsModal({ project, onClose, onSync }: Props) {
           )}
         </div>
 
-        <div className="flex items-center justify-end gap-2 border-t border-[#22252E] px-5 py-3">
+        <div className="flex items-center justify-end gap-2 border-t border-nx-line2 px-5 py-3">
           <button
             type="button"
             onClick={onClose}
@@ -104,7 +104,7 @@ export function SyncAgentsModal({ project, onClose, onSync }: Props) {
             type="button"
             disabled={busy}
             onClick={() => void run(true)}
-            className="rounded-lg border border-[#2E323E] bg-[#1C1F27] px-3 py-1.5 text-xs font-medium text-zinc-100 transition-colors hover:bg-[#242833] disabled:opacity-50"
+            className="rounded-lg border border-nx-line3 bg-nx-hi px-3 py-1.5 text-xs font-medium text-zinc-100 transition-colors hover:bg-nx-hover disabled:opacity-50"
           >
             {busy ? 'Running…' : 'Preview Diff'}
           </button>

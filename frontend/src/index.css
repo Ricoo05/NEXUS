@@ -2,17 +2,54 @@
 @tailwind components;
 @tailwind utilities;
 
+/* ------------------------------------------------------------------------------------------------
+   NEXUS theme — "ink + triad". A deep ink canvas; the three provider colours (coral Claude, sky
+   Antigravity, emerald Codex) are the only chroma in the app. Tokens are consumed through Tailwind
+   (`bg-nx-panel`, `border-nx-line`, ...), so the whole look is changed here.
+   ------------------------------------------------------------------------------------------------ */
+:root {
+  --nx-base: #090a10;
+  --nx-sunk: #0b0c13;
+  --nx-panel: #10121b;
+  --nx-raised: #151824;
+  --nx-hi: #1b1f2d;
+  --nx-hover: #222738;
+  --nx-line: #1b1e2b;
+  --nx-line2: #262a3b;
+  --nx-line3: #353a52;
+
+  --nx-claude: 224 138 94;
+  --nx-agy: 56 189 248;
+  --nx-codex: 52 211 153;
+  --nx-triad-v: linear-gradient(180deg, rgb(var(--nx-claude)) 0%, rgb(var(--nx-agy)) 52%, rgb(var(--nx-codex)) 100%);
+  --nx-triad: linear-gradient(110deg, rgb(var(--nx-claude)) 0%, rgb(var(--nx-agy)) 52%, rgb(var(--nx-codex)) 100%);
+  --nx-ease: cubic-bezier(0.22, 1, 0.36, 1);
+}
+
 @layer base {
   html,
   body,
   #root {
     height: 100%;
     margin: 0;
-    background-color: #0e0f12;
-    color: #e4e4e7;
+    color: #e6e7ee;
     font-family: Inter, "Segoe UI Variable Display", "Segoe UI", system-ui, -apple-system, sans-serif;
-    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11", "ss01";
+    letter-spacing: -0.006em;
     -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  /* The canvas: ink, with a very faint triad glow at the top edge (never behind text-heavy areas). */
+  body {
+    background-color: var(--nx-base);
+    background-image:
+      radial-gradient(900px 480px at 4% -4%, rgb(var(--nx-claude) / 0.24), transparent 70%),
+      radial-gradient(860px 460px at 52% -8%, rgb(var(--nx-agy) / 0.20), transparent 70%),
+      radial-gradient(820px 480px at 104% -4%, rgb(var(--nx-codex) / 0.20), transparent 70%),
+      radial-gradient(900px 300px at 50% 118%, rgb(var(--nx-agy) / 0.07), transparent 70%);
+    background-repeat: no-repeat;
+    background-attachment: fixed;
   }
 
   .font-mono,
@@ -22,20 +59,169 @@
     font-variant-numeric: tabular-nums;
   }
 
+  ::selection {
+    background: rgb(var(--nx-agy) / 0.28);
+    color: #fff;
+  }
+
   ::-webkit-scrollbar {
-    width: 7px;
-    height: 7px;
+    width: 8px;
+    height: 8px;
   }
   ::-webkit-scrollbar-track {
     background: transparent;
   }
   ::-webkit-scrollbar-thumb {
-    background: #272a34;
+    background: #232738;
     border-radius: 999px;
+    border: 2px solid transparent;
+    background-clip: padding-box;
   }
   ::-webkit-scrollbar-thumb:hover {
-    background: #383d4c;
+    background: #353a52;
+    background-clip: padding-box;
+    border: 2px solid transparent;
   }
+
+  :focus-visible {
+    outline: 2px solid rgb(var(--nx-agy) / 0.55);
+    outline-offset: 2px;
+  }
+}
+
+@layer components {
+  /* Wordmark: the three providers as one mark. */
+  .nx-mark {
+    position: relative;
+    display: inline-block;
+    height: 20px;
+    width: 20px;
+  }
+  .nx-mark i {
+    position: absolute;
+    height: 7px;
+    width: 7px;
+    border-radius: 999px;
+    box-shadow: 0 0 10px 0 currentColor;
+  }
+  .nx-mark i:nth-child(1) { left: 1px; bottom: 2px; color: rgb(var(--nx-claude)); background: currentColor; }
+  .nx-mark i:nth-child(2) { left: 6.5px; top: 2px; color: rgb(var(--nx-agy)); background: currentColor; }
+  .nx-mark i:nth-child(3) { right: 1px; bottom: 2px; color: rgb(var(--nx-codex)); background: currentColor; }
+
+  .nx-wordmark {
+    font-size: 12.5px;
+    font-weight: 650;
+    letter-spacing: 0.22em;
+    background: var(--nx-triad);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+
+  /* Glass surfaces */
+  .nx-glass {
+    background: linear-gradient(180deg, rgb(255 255 255 / 0.035), rgb(255 255 255 / 0.015));
+    border: 1px solid rgb(255 255 255 / 0.07);
+    box-shadow: 0 1px 0 rgb(255 255 255 / 0.04) inset, 0 12px 32px -18px rgb(0 0 0 / 0.7);
+    backdrop-filter: blur(10px);
+  }
+
+  /* Composer: soft glass card; on focus the border becomes the triad gradient. */
+  .nx-composer {
+    position: relative;
+    border-radius: 20px;
+    background: linear-gradient(180deg, #12141f, #0e1018);
+    box-shadow: 0 18px 40px -22px rgb(0 0 0 / 0.9), 0 0 0 1px rgb(255 255 255 / 0.07) inset;
+    transition: box-shadow 0.25s var(--nx-ease);
+  }
+  .nx-composer::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    padding: 1px;
+    background: var(--nx-triad);
+    opacity: 0;
+    transition: opacity 0.35s var(--nx-ease);
+    -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+    -webkit-mask-composite: xor;
+    mask: linear-gradient(#000 0 0) content-box exclude, linear-gradient(#000 0 0);
+    pointer-events: none;
+  }
+  .nx-composer:focus-within::before {
+    opacity: 0.85;
+  }
+  .nx-composer:focus-within {
+    box-shadow: 0 18px 44px -20px rgb(var(--nx-agy) / 0.28), 0 0 0 1px transparent inset;
+  }
+
+  /* Messages */
+  .nx-user-bubble {
+    border: 1px solid rgb(255 255 255 / 0.08);
+    background: linear-gradient(180deg, rgb(255 255 255 / 0.075), rgb(255 255 255 / 0.04));
+    box-shadow: 0 8px 22px -16px rgb(0 0 0 / 0.8);
+  }
+  .nx-assistant {
+    position: relative;
+    padding-left: 18px;
+  }
+  /* A thin rail along every answer: the triad for a combined answer, one colour for a single provider. */
+  .nx-assistant::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    top: 4px;
+    bottom: 4px;
+    width: 2px;
+    border-radius: 2px;
+    background: var(--nx-rail, var(--nx-triad-v));
+    opacity: 0.7;
+  }
+  .nx-assistant[data-rail="claude"] { --nx-rail: rgb(var(--nx-claude)); }
+  .nx-assistant[data-rail="antigravity"] { --nx-rail: rgb(var(--nx-agy)); }
+  .nx-assistant[data-rail="codex"] { --nx-rail: rgb(var(--nx-codex)); }
+
+  .nx-rise {
+    animation: nx-rise 0.45s var(--nx-ease) both;
+  }
+
+  /* Primary send button */
+  .nx-send {
+    background: var(--nx-triad);
+    color: #0a0b10;
+    box-shadow: 0 6px 18px -8px rgb(var(--nx-agy) / 0.6);
+    transition: transform 0.2s var(--nx-ease), filter 0.2s, box-shadow 0.2s;
+  }
+  .nx-send:hover:not(:disabled) {
+    transform: translateY(-1px);
+    filter: brightness(1.08);
+  }
+  .nx-send:disabled {
+    background: #1b1f2d;
+    color: #5b6075;
+    box-shadow: none;
+  }
+
+  /* Sidebar active item: a soft triad tick */
+  .nx-active {
+    position: relative;
+    background: linear-gradient(90deg, rgb(255 255 255 / 0.07), rgb(255 255 255 / 0.02));
+  }
+  .nx-active::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    top: 22%;
+    bottom: 22%;
+    width: 2px;
+    border-radius: 2px;
+    background: var(--nx-triad-v);
+  }
+}
+
+@keyframes nx-rise {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: none; }
 }
 
 @media (prefers-reduced-motion: reduce) {

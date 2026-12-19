@@ -57,7 +57,7 @@ export function CommandPalette(props: PaletteProps) {
         role="dialog"
         aria-modal="true"
         aria-label="Command palette"
-        className="w-full max-w-lg overflow-hidden rounded-xl border border-[#2A2E3A] bg-[#15171D] shadow-2xl"
+        className="w-full max-w-lg overflow-hidden rounded-xl border border-nx-line2 bg-nx-raised shadow-2xl"
       >
         <Command
           label="NEXUS command palette"
@@ -69,7 +69,7 @@ export function CommandPalette(props: PaletteProps) {
           <Command.Input
             ref={inputRef}
             placeholder="Jump to a thread, project, or action…"
-            className="w-full border-b border-[#22252E] bg-transparent px-4 py-3 text-[13.5px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
+            className="w-full border-b border-nx-line2 bg-transparent px-4 py-3 text-[13.5px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
           />
           <Command.List className="max-h-[52vh] overflow-y-auto p-1.5">
             <Command.Empty className="px-3 py-6 text-center text-xs text-zinc-500">No results found.</Command.Empty>
@@ -143,7 +143,7 @@ export function CommandPalette(props: PaletteProps) {
               </Command.Group>
             )}
           </Command.List>
-          <div className="flex items-center justify-between border-t border-[#22252E] px-3.5 py-2 font-mono text-[10px] text-zinc-500">
+          <div className="flex items-center justify-between border-t border-nx-line2 px-3.5 py-2 font-mono text-[10px] text-zinc-500">
             <span>↑↓ navigate · ↵ select · esc close</span>
             <span>Ctrl+K</span>
           </div>

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { ChevronDown, ChevronRight, FileDiff, Loader2, Sparkles } from 'lucide-react';
+import { ChevronDown, ChevronRight, FileDiff, Loader2 } from 'lucide-react';
 import { EXECUTION_MODES, modelLabel, providerDisplay } from '../models';
 import { isProviderId } from '../providers';
 import { PROVIDER_DOT } from '../providers';
@@ -32,7 +32,7 @@ const STARTERS = [
 function DiffCard({ card, onOpenDrawer }: { card: FileDiffCard; onOpenDrawer: () => void }) {
   const [open, setOpen] = useState(false);
   return (
-    <div className="my-2 overflow-hidden rounded-lg border border-[#252833] bg-[#13151A]">
+    <div className="my-2 overflow-hidden rounded-lg border border-nx-line2 bg-nx-panel">
       <div className="flex items-center justify-between gap-2 px-3 py-2 text-xs">
         <button
           type="button"
@@ -54,7 +54,7 @@ function DiffCard({ card, onOpenDrawer }: { card: FileDiffCard; onOpenDrawer: ()
         </button>
       </div>
       {open && card.diff && (
-        <pre className="max-h-72 overflow-auto border-t border-[#20232C] bg-[#0D0F13] p-3 font-mono text-[11.5px] leading-relaxed">
+        <pre className="max-h-72 overflow-auto border-t border-nx-line bg-nx-sunk p-3 font-mono text-[11.5px] leading-relaxed">
           {card.diff.split('\n').map((line, i) => {
             const cls = line.startsWith('+') && !line.startsWith('+++')
               ? 'bg-emerald-500/10 text-emerald-300'
@@ -81,7 +81,7 @@ function CompareAccordion({ contributions, catalog }: { contributions: ProviderC
   if (contributions.length < 2) return null;
 
   return (
-    <div className="mt-3 rounded-lg border border-[#232630] bg-[#13151A]">
+    <div className="mt-3 rounded-lg border border-nx-line2 bg-nx-panel">
       <button
         type="button"
         onClick={() => setOpen((v) => !v)}
@@ -95,7 +95,7 @@ function CompareAccordion({ contributions, catalog }: { contributions: ProviderC
       </button>
 
       {open && (
-        <div className="border-t border-[#20232C] p-3">
+        <div className="border-t border-nx-line p-3">
           <div className="mb-2.5 flex items-center gap-1">
             <button
               type="button"
@@ -124,7 +124,7 @@ function CompareAccordion({ contributions, catalog }: { contributions: ProviderC
           {activeTab === 'grid' ? (
             <div className="grid grid-cols-1 gap-2.5 md:grid-cols-3">
               {contributions.map((c) => (
-                <div key={c.provider} className="min-w-0 rounded-md border border-[#22252E] bg-[#0F1115] p-3">
+                <div key={c.provider} className="min-w-0 rounded-md border border-nx-line2 bg-nx-panel p-3">
                   <div className="mb-2 flex items-center justify-between gap-2">
                     <span className="inline-flex items-center gap-1.5 text-[12px] font-medium text-zinc-200">
                       <span className={`h-2 w-2 rounded-full ${PROVIDER_DOT[c.provider]}`} />
@@ -154,7 +154,7 @@ function CompareAccordion({ contributions, catalog }: { contributions: ProviderC
               const c = contributions.find((x) => x.provider === activeTab);
               if (!c) return null;
               return (
-                <div className="rounded-md border border-[#22252E] bg-[#0F1115] p-3.5">
+                <div className="rounded-md border border-nx-line2 bg-nx-panel p-3.5">
                   <div className="mb-2 flex items-center justify-between">
                     <span className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-100">
                       <span className={`h-2 w-2 rounded-full ${PROVIDER_DOT[c.provider]}`} />
@@ -200,8 +200,12 @@ export function ThreadCanvas({ messages, catalog, activeProjectName, onUseStarte
     return (
       <div className="flex flex-1 flex-col items-center justify-center px-6 pb-10">
         <div className="w-full max-w-[680px] text-center">
-          <div className="mx-auto mb-4 flex h-10 w-10 items-center justify-center rounded-xl border border-[#262932] bg-[#15181E]">
-            <Sparkles className="h-5 w-5 text-zinc-200" />
+          <div className="nx-glass mx-auto mb-5 flex h-12 w-12 items-center justify-center rounded-2xl">
+            <span className="nx-mark scale-125" aria-hidden="true">
+              <i />
+              <i />
+              <i />
+            </span>
           </div>
           <h1 className="text-[22px] font-semibold tracking-tight text-zinc-100">
             What should we build next?
@@ -215,7 +219,7 @@ export function ThreadCanvas({ messages, catalog, activeProjectName, onUseStarte
                 key={s}
                 type="button"
                 onClick={() => onUseStarter(s)}
-                className="rounded-xl border border-[#232630] bg-[#14161B] p-3.5 text-[12.5px] leading-relaxed text-zinc-300 transition-colors hover:border-[#343846] hover:bg-[#191C22] hover:text-zinc-100"
+                className="rounded-xl border border-nx-line2 bg-nx-panel p-3.5 text-[12.5px] leading-relaxed text-zinc-300 transition-colors hover:border-nx-line3 hover:bg-nx-hi hover:text-zinc-100"
               >
                 {s}
               </button>
@@ -233,8 +237,8 @@ export function ThreadCanvas({ messages, catalog, activeProjectName, onUseStarte
           if (msg.role === 'user') {
             const modeLabel = EXECUTION_MODES.find((m) => m.id === msg.mode)?.short;
             return (
-              <div key={msg.id} className="flex flex-col items-end">
-                <div className="max-w-[82%] rounded-2xl border border-[#272A34] bg-[#1B1E25] px-4 py-2.5 text-[14px] leading-relaxed text-zinc-100 whitespace-pre-wrap break-words">
+              <div key={msg.id} className="nx-rise flex flex-col items-end">
+                <div className="nx-user-bubble max-w-[82%] rounded-[20px] px-4 py-2.5 text-[14px] leading-relaxed text-zinc-100 whitespace-pre-wrap break-words">
                   {msg.content}
                 </div>
                 <div className="mt-1 flex items-center gap-2 px-1 font-mono text-[10px] text-zinc-600">
@@ -250,8 +254,10 @@ export function ThreadCanvas({ messages, catalog, activeProjectName, onUseStarte
           const cutMembers = (msg.contributions ?? []).filter((c) => isStragglerCut(c));
           const elapsedSec = msg.streaming && msg.startedAtMs ? Math.max(0, Math.floor((nowMs - msg.startedAtMs) / 1000)) : null;
           const effortEntries = Object.entries(msg.routing?.effort_adjustments ?? {});
+          // One provider answered -> its colour; a combined answer keeps the triad rail.
+          const railProvider = msg.synthesisBasis?.length === 1 ? msg.synthesisBasis[0] : (msg.contributions?.length === 1 ? msg.contributions[0].provider : undefined);
           return (
-            <div key={msg.id} className="min-w-0">
+            <div key={msg.id} className="nx-assistant nx-rise min-w-0" data-rail={railProvider}>
               {/* Quiet Live Progress, Cut, & Error Pills */}
               {(thinking.length > 0 || (msg.streaming && (errored.length > 0 || cutMembers.length > 0))) && (
                 <div className="mb-3 space-y-1.5">
@@ -259,7 +265,7 @@ export function ThreadCanvas({ messages, catalog, activeProjectName, onUseStarte
                     {thinking.map((c) => (
                       <span
                         key={c.provider}
-                        className="inline-flex items-center gap-1.5 rounded-full border border-[#262932] bg-[#15181E] px-2.5 py-1 text-[11.5px] text-zinc-300"
+                        className="inline-flex items-center gap-1.5 rounded-full border border-nx-line2 bg-nx-raised px-2.5 py-1 text-[11.5px] text-zinc-300"
                       >
                         <Loader2 className="h-3 w-3 animate-spin text-zinc-400" />
                         <span className={`h-1.5 w-1.5 rounded-full ${PROVIDER_DOT[c.provider]}`} />
@@ -272,7 +278,7 @@ export function ThreadCanvas({ messages, catalog, activeProjectName, onUseStarte
                     {msg.streaming && cutMembers.map((c) => (
                       <span
                         key={c.provider}
-                        className="inline-flex items-center gap-1.5 rounded-full border border-[#262932] bg-[#13151B] px-2.5 py-1 text-[11.5px] text-zinc-400"
+                        className="inline-flex items-center gap-1.5 rounded-full border border-nx-line2 bg-nx-panel px-2.5 py-1 text-[11.5px] text-zinc-400"
                       >
                         <span>{providerDisplay(c.provider)}</span>
                         <span className="font-mono text-[10px] text-zinc-500">cut to save time</span>
@@ -306,7 +312,7 @@ export function ThreadCanvas({ messages, catalog, activeProjectName, onUseStarte
                   {msg.routing && (
                     <span
                       title={msg.routing.reason}
-                      className="inline-flex items-center gap-1 rounded-full border border-[#262932] bg-[#14161B] px-2 py-0.5 text-zinc-300"
+                      className="inline-flex items-center gap-1 rounded-full border border-nx-line2 bg-nx-panel px-2 py-0.5 text-zinc-300"
                     >
                       <span>{msg.routing.requested}</span>
                       <span className="text-zinc-500">→</span>
@@ -319,12 +325,12 @@ export function ThreadCanvas({ messages, catalog, activeProjectName, onUseStarte
                     </span>
                   )}
                   {effortEntries.length > 0 && (
-                    <span className="rounded-full border border-[#252832] bg-[#12141A] px-2 py-0.5 text-zinc-400">
+                    <span className="rounded-full border border-nx-line2 bg-nx-panel px-2 py-0.5 text-zinc-400">
                       effort: {effortEntries.map(([p, ef]) => `${displayProviderName(p)}=${ef}`).join(', ')}
                     </span>
                   )}
                   {!msg.streaming && msg.consensus && (
-                    <span className="rounded-full border border-[#262932] bg-[#14161B] px-2 py-0.5 text-zinc-300">
+                    <span className="rounded-full border border-nx-line2 bg-nx-panel px-2 py-0.5 text-zinc-300">
                       consensus: {msg.consensus.level} ({msg.consensus.score.toFixed(2)})
                     </span>
                   )}
@@ -388,7 +394,7 @@ export function ThreadCanvas({ messages, catalog, activeProjectName, onUseStarte
                       const prevUser = [...messages].reverse().find((m) => m.role === 'user');
                       if (prevUser) onRetrySimulated(prevUser.content);
                     }}
-                    className="rounded-lg border border-[#323645] bg-[#1A1D24] px-3 py-1.5 text-xs font-medium text-zinc-100 transition-colors hover:bg-[#232732]"
+                    className="rounded-lg border border-nx-line3 bg-nx-hi px-3 py-1.5 text-xs font-medium text-zinc-100 transition-colors hover:bg-nx-hover"
                   >
                     Run Simulated Preview
                   </button>
