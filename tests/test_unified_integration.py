@@ -1,6 +1,8 @@
 """Unified V2 integration tests covering the 4 merge seams (zero live provider calls)."""
 from __future__ import annotations
 
+import sys
+
 from pathlib import Path
 import tempfile
 import unittest
@@ -84,6 +86,7 @@ class UnifiedIntegrationTests(unittest.TestCase):
         self.assertEqual(Coordinator._effective_state({"state": "available", "paused": True, "cooldown_until": None}, "available", now), "available")
         self.assertEqual(Coordinator._effective_state({"state": "unknown", "paused": False, "cooldown_until": None}, "auth_required", now), "auth_required")
 
+    @unittest.skipUnless(sys.platform == "win32", "asserts Windows %LOCALAPPDATA%\\Temp and drive-root semantics")
     def test_universal_project_context_and_safe_dir_guards(self) -> None:
         from nexus.isolation import is_safe_project_dir
         from nexus.projects import build_context_packet, render_context_prompt, resolve_project_root

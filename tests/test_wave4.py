@@ -1,6 +1,8 @@
 """Wave 4 tests: AppContainer environment isolation, paid-key stripping, and auth_setup helpers."""
 from __future__ import annotations
 
+import sys
+
 import json
 import os
 from pathlib import Path
@@ -20,6 +22,7 @@ from nexus.isolation import (
 
 
 class Wave4IsolationAndAuthTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == "win32", "wchar_t is 2 bytes only on Windows; the env block is a Win32 API structure")
     def test_encode_win_env_sorted_double_nul(self) -> None:
         buf = _encode_win_env({"z_var": "last", "A_VAR": "first", "BAD=KEY": "skip", "NUL": "a\x00b"})
         raw = bytes(buf).decode("utf-16-le")

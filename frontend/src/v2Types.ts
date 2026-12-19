@@ -3,7 +3,7 @@ import type { ProviderId } from './types';
 export type ReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 
 /** Exact modes from .nexus/collab/CONTRACT.md (v1). */
-export type ExecutionModeV2 = 'council' | 'parallel_split' | 'failover' | 'single';
+export type ExecutionModeV2 = 'auto' | 'council' | 'parallel_split' | 'failover' | 'single';
 
 export type PresetKey = 'fast' | 'balanced' | 'max_intelligence' | 'custom';
 
