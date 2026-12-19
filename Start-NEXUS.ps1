@@ -1,23 +1,15 @@
 <#
 .SYNOPSIS
-  Start NEXUS (loopback backend + the built Command Matrix UI) silently and open it as an app window.
+  Start NEXUS silently (loopback backend + clean Codex-style desktop UI) with zero lingering terminal popups.
 
 .DESCRIPTION
   * Resolves the repo root from this script's location.
   * Finds a Python that can import NEXUS (repo .venv, sibling NEXUS-worktrees\*\.venv, NEXUS_PYTHON, PATH).
-  * Sets PYTHONPATH and NEXUS_WORKSPACE_ROOTS (your Codex workspace + this repo) and strips paid-API env vars.
-  * Never spawns a second server: if a NEXUS server already answers on the port it is reused.
-  * Backend + frontend run as ONE hidden process (the backend serves frontend\dist); logs go to .nexus\logs\,
-    the PID to .nexus\run\.
-  * Polls /health with a timeout and shows an error dialog (plus the log tail) if it never comes up.
-  * Opens Microsoft Edge in App Mode (msedge --app=URL); falls back to Chrome, then the default browser.
-
-  Dispatch stays fail-closed until the isolation boundary is verified; this launcher changes none of that.
-
-.EXAMPLE
-  .\Start-NEXUS.ps1
-.EXAMPLE
-  .\Start-NEXUS.ps1 -NoBrowser -Port 8765
+  * Sets PYTHONPATH and NEXUS_WORKSPACE_ROOTS and strips paid-API env vars.
+  * Reuses an already-running NEXUS server on the port instead of spawning a duplicate.
+  * Runs backend + built frontend\dist as ONE hidden process; logs go to .nexus\logs\, PID to .nexus\run\.
+  * Falls back cleanly to npm.cmd if pnpm is missing when building frontend\dist.
+  * Opens Microsoft Edge in App Mode (msedge --app=URL); falls back to Chrome, then default browser.
 #>
 [CmdletBinding()]
 param(
@@ -26,7 +18,8 @@ param(
   [string]$Python = '',
   [int]$TimeoutSeconds = 45,
   [switch]$NoBrowser,
-  [switch]$ForceBuild
+  [switch]$ForceBuild,
+  [switch]$Silent
 )
 
 $ErrorActionPreference = 'Stop'
@@ -36,51 +29,74 @@ $P = Get-NexusPaths -RepoRoot $RepoRoot
 $Url = "http://127.0.0.1:$Port/"
 Initialize-NexusDirs -Paths $P
 
-# One launcher at a time (double-clicking the shortcut twice must not start two servers).
+function Write-NexusLog {
+  param([string]$Message, [string]$Color = 'Gray')
+  if (-not $Silent) { Write-Host $Message -ForegroundColor $Color }
+}
+
+function Build-NexusFrontendWithFallback {
+  param([Parameter(Mandatory = $true)]$Paths)
+  try {
+    Build-NexusFrontend -Paths $Paths
+  } catch {
+    $npm = Get-Command 'npm.cmd' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    $viteLocal = Join-Path $Paths.Frontend 'node_modules\.bin\vite.cmd'
+    if (Test-Path -LiteralPath $viteLocal) {
+      $r = Invoke-NexusNative -File $viteLocal -Arguments @('build') -WorkingDirectory $Paths.Frontend
+      Set-Content -LiteralPath $Paths.BuildLog -Value $r.Output
+      if ($r.ExitCode -eq 0 -and (Test-Path -LiteralPath (Join-Path $Paths.Dist 'index.html'))) { return }
+    }
+    if ($npm) {
+      $r = Invoke-NexusNative -File $npm.Source -Arguments @('run', 'build') -WorkingDirectory $Paths.Frontend
+      Set-Content -LiteralPath $Paths.BuildLog -Value $r.Output
+      if ($r.ExitCode -eq 0 -and (Test-Path -LiteralPath (Join-Path $Paths.Dist 'index.html'))) { return }
+    }
+    throw
+  }
+}
+
 $mutex = New-Object System.Threading.Mutex($false, 'Local\NEXUS-Launcher')
 $hasLock = $false
 try {
   try { $hasLock = $mutex.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $hasLock = $true }
   if (-not $hasLock) {
-    Write-Host 'Another NEXUS launcher is starting the server; waiting for it...'
     $until = (Get-Date).AddSeconds($TimeoutSeconds)
     while ((Get-Date) -lt $until) {
       if (Get-NexusHealth -Port $Port) {
         if (-not $NoBrowser) { [void](Open-NexusApp -Url $Url) }
         exit 0
       }
-      Start-Sleep -Milliseconds 400
+      Start-Sleep -Milliseconds 350
     }
     Show-NexusError -Message "NEXUS did not become healthy on port $Port. See $($P.LogDir)"
     exit 1
   }
 
-  # --- already running? reuse it ------------------------------------------------------------------
+  # Reuse healthy running server.
   if (Test-NexusPort -Port $Port) {
     $health = Get-NexusHealth -Port $Port
     if ($health) {
-      Write-Host "NEXUS is already running on $Url (v$($health.version)); not starting a second server." -ForegroundColor Green
+      Write-NexusLog "NEXUS is already running on $Url (v$($health.version))." 'Green'
       if (-not $NoBrowser) { [void](Open-NexusApp -Url $Url) }
       exit 0
     }
-    Show-NexusError -Message "Port $Port is in use by another program, so NEXUS cannot start. Free the port or run: .\Start-NEXUS.ps1 -Port <other>"
+    Show-NexusError -Message "Port $Port is in use by another program. Free the port or pass -Port <other>."
     exit 2
   }
 
-  # A tracked process that is alive but not listening is a hung start: end it, drop stale files.
+  # Clean up any hung tracked process from an earlier run.
   $stale = Get-NexusTrackedProcess -Paths $P
   if ($stale) { [void](Stop-NexusProcessTree -ProcessId $stale.Id) }
   Remove-NexusPidFiles -Paths $P
 
-  # --- python + frontend ---------------------------------------------------------------------------
   $py = Resolve-NexusPython -RepoRoot $RepoRoot -Override $Python
   if (-not $py) {
-    Show-NexusError -Message ("No Python with NEXUS' dependencies was found.`n`nCreate one:`n  python -m venv .venv`n  .\.venv\Scripts\python.exe -m pip install -r requirements-lock.txt`n`nor set NEXUS_PYTHON to an existing interpreter.")
+    Show-NexusError -Message ("No Python with NEXUS dependencies was found.`n`nCreate one:`n  python -m venv .venv`n  .\.venv\Scripts\python.exe -m pip install -r requirements-lock.txt`n`nor set NEXUS_PYTHON.")
     exit 3
   }
   if ($ForceBuild -or -not (Test-Path -LiteralPath (Join-Path $P.Dist 'index.html'))) {
-    Write-Host 'Building the Command Matrix UI (first run only)...' -ForegroundColor Cyan
-    try { Build-NexusFrontend -Paths $P } catch {
+    Write-NexusLog 'Building NEXUS desktop UI...' 'Cyan'
+    try { Build-NexusFrontendWithFallback -Paths $P } catch {
       Show-NexusError -Message ("The frontend is not built and could not be built automatically.`n`n$($_.Exception.Message)`n`n" +
         "Run once in the repo:  cd frontend; pnpm install --frozen-lockfile; pnpm build`n" +
         "(no pnpm? use:  npm exec --yes --package=pnpm@11 -- pnpm install --frozen-lockfile, then the same with `"build`")")
@@ -88,7 +104,6 @@ try {
     }
   }
 
-  # --- environment for the child process only (restored afterwards) ---------------------------------
   $roots = "local=$RepoRoot"
   if (Test-Path -LiteralPath $WorkspaceRoot) { $roots = "codex=$WorkspaceRoot;$roots" }
   if ($env:NEXUS_WORKSPACE_ROOTS) {
@@ -107,14 +122,13 @@ try {
   $saved = @{}
   foreach ($name in (@($setVars.Keys) + $paidApiVars)) { $saved[$name] = [Environment]::GetEnvironmentVariable($name, 'Process') }
 
-  # rotate oversized logs so they cannot grow without bound
   foreach ($log in @($P.OutLog, $P.ErrLog)) {
     if ((Test-Path -LiteralPath $log) -and ((Get-Item -LiteralPath $log).Length -gt 5MB)) {
       Move-Item -LiteralPath $log -Destination "$log.1" -Force -ErrorAction SilentlyContinue
     }
   }
 
-  Write-Host "Starting NEXUS backend + UI on $Url ..." -ForegroundColor Cyan
+  Write-NexusLog "Starting NEXUS backend + UI on $Url ..." 'Cyan'
   try {
     foreach ($name in $setVars.Keys) { [Environment]::SetEnvironmentVariable($name, $setVars[$name], 'Process') }
     foreach ($name in $paidApiVars) { [Environment]::SetEnvironmentVariable($name, $null, 'Process') }
@@ -129,13 +143,12 @@ try {
   $info = [ordered]@{ pid = $proc.Id; port = $Port; url = $Url; python = $py; started = (Get-Date).ToString('o'); workspace_roots = $roots }
   Set-Content -LiteralPath $P.InfoFile -Value ($info | ConvertTo-Json) -Encoding UTF8
 
-  # --- wait for /health -------------------------------------------------------------------------------
   $healthy = $false
   $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
   while ((Get-Date) -lt $deadline) {
     if ($proc.HasExited) { break }
     if ((Test-NexusPort -Port $Port) -and (Get-NexusHealth -Port $Port)) { $healthy = $true; break }
-    Start-Sleep -Milliseconds 400
+    Start-Sleep -Milliseconds 300
   }
   if (-not $healthy) {
     $tail = Get-NexusLogTail -File $P.ErrLog -Lines 12
@@ -146,10 +159,9 @@ try {
     exit 1
   }
 
-  Write-Host "NEXUS is up: $Url   (PID $($proc.Id), logs: $($P.LogDir))" -ForegroundColor Green
+  Write-NexusLog "NEXUS is up: $Url (PID $($proc.Id))" 'Green'
   if (-not $NoBrowser) {
-    $kind = Open-NexusApp -Url $Url
-    Write-Host "Opened in: $kind"
+    [void](Open-NexusApp -Url $Url)
   }
   exit 0
 } finally {
