@@ -159,4 +159,452 @@ describe('NEXUS V2 Codex-style Desktop UI', () => {
     expect(await screen.findByText(/Planned on Live Coordinator/i)).toBeTruthy();
     expect(screen.getByRole('button', { name: /Compare Claude · Antigravity · Codex/i })).toBeTruthy();
   });
+
+  it('allows selecting Auto mode and renders routing, consensus, and straggler cut badges calmly', async () => {
+    render(<App />);
+    await screen.findByText('What should we build next?');
+    fireEvent.click(screen.getByRole('button', { name: 'Combined' }));
+    const autoBtn = screen.getByRole('button', { name: /Adaptive \(Auto\)/i });
+    expect(autoBtn).toBeTruthy();
+    fireEvent.click(autoBtn);
+    expect(screen.getByRole('button', { name: 'Auto' })).toBeTruthy();
+
+    const { ThreadCanvas } = await import('./components/ThreadCanvas');
+    const { DEFAULT_MODELS } = await import('./models');
+    render(
+      <ThreadCanvas
+        messages={[
+          {
+            id: 'msg_auto_1',
+            role: 'assistant',
+            content: 'Unified consensus answer.',
+            createdAt: '2026-12-20T00:00:00Z',
+            mode: 'council',
+            routing: {
+              requested: 'auto',
+              resolved: 'council',
+              reason: 'complex request benefits from synthesis',
+              effort_adjustments: { claude: 'high' },
+            },
+            consensus: { score: 0.72, level: 'high', outliers: ['codex'] },
+            contributions: [
+              { provider: 'claude', model: 'sonnet', effort: 'high', status: 'done', content: 'Claude view.' },
+              { provider: 'antigravity', model: 'gemini-helium-medium', effort: 'medium', status: 'done', content: 'AGY view.' },
+              { provider: 'codex', model: 'gpt-6.2-sol', effort: 'medium', status: 'skipped', errorCode: 'straggler_cut', content: '' },
+            ],
+          },
+        ]}
+        catalog={DEFAULT_MODELS}
+        activeProjectName="NEXUS"
+        onUseStarter={() => {}}
+        onOpenDiffInDrawer={() => {}}
+      />
+    );
+    expect(screen.getByText('council')).toBeTruthy();
+    expect(screen.getByText('complex request benefits from synthesis')).toBeTruthy();
+    expect(screen.getByText(/effort: Claude=high/i)).toBeTruthy();
+    expect(screen.getByText(/consensus: high \(0\.72\)/i)).toBeTruthy();
+    expect(screen.getByText(/outlier: Codex/i)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: /Compare Claude · Antigravity · Codex/i }));
+    expect(screen.getByText('Cut to save time.')).toBeTruthy();
+    expect(screen.queryByText('straggler_cut')).toBeNull();
+  });
+
+  it('renders provisional_answer draft then replaces cleanly on synthesis_done, and renders hedge notes neutrally', async () => {
+    const encoder = new TextEncoder();
+    const ssePayload = [
+      'event: message_started\ndata: {"id":"msg-sse-1","routing":{"requested":"auto","resolved":"council","reason":"parallel synthesis"}}\n\n',
+      'event: agent_started\ndata: {"provider":"claude","model":"sonnet","effort":"low"}\n\n',
+      'event: agent_done\ndata: {"provider":"claude","status":"ok","text":"Provisional answer from Claude."}\n\n',
+      'event: provisional_answer\ndata: {"provider":"claude","text":"Provisional answer from Claude.","basis":["claude"]}\n\n',
+    ];
+    let releaseSecondChunk!: () => void;
+    const secondChunkGate = new Promise<void>((res) => {
+      releaseSecondChunk = res;
+    });
+    const stream = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        controller.enqueue(encoder.encode(ssePayload.join('')));
+        await secondChunkGate;
+        controller.enqueue(
+          encoder.encode(
+            'event: synthesis_done\ndata: {"provider":"antigravity","text":"Final synthesized response.","basis":["claude","antigravity"]}\n\n' +
+              'event: message_done\ndata: {"message":{"id":"msg-sse-1","mode":"auto","routing":{"requested":"auto","resolved":"council","reason":"parallel synthesis"},"agents":{"claude":{"model":"sonnet","effort":"low","status":"ok","text":"Provisional answer from Claude."}},"synthesis":{"text":"Final synthesized response.","basis":["claude","antigravity"]}}}\n\n'
+          )
+        );
+        controller.close();
+      },
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(stream, { status: 200, headers: { 'Content-Type': 'text/event-stream' } }))
+    );
+
+    const { consumeContractSse } = await import('./v2Api');
+    const { ThreadCanvas } = await import('./components/ThreadCanvas');
+    const { DEFAULT_MODELS } = await import('./models');
+    const updates: import('./v2Types').ThreadMessage[] = [];
+    const initialMsg: import('./v2Types').ThreadMessage = {
+      id: 'msg-sse-1',
+      role: 'assistant',
+      content: '',
+      createdAt: '2026-12-20T00:00:00Z',
+      mode: 'auto',
+      streaming: true,
+    };
+    const ssePromise = consumeContractSse('/api/threads/thr-1/stream', initialMsg, {
+      onAssistantUpdate: (m: import('./v2Types').ThreadMessage) => updates.push(m),
+    });
+
+    await vi.waitFor(() => {
+      expect(updates.some((u) => u.provisional && u.content === 'Provisional answer from Claude.')).toBe(true);
+    });
+    const draftMsg = updates.find((u) => u.provisional)!;
+    const { rerender } = render(
+      <ThreadCanvas
+        messages={[draftMsg]}
+        catalog={DEFAULT_MODELS}
+        activeProjectName="NEXUS"
+        onUseStarter={() => {}}
+        onOpenDiffInDrawer={() => {}}
+      />
+    );
+    expect(screen.getByText('Draft, refining...')).toBeTruthy();
+    expect(screen.getByText('Provisional answer from Claude.')).toBeTruthy();
+
+    releaseSecondChunk();
+    const finalMsg = await ssePromise;
+    expect(finalMsg.provisional).toBe(false);
+    expect(finalMsg.content).toBe('Final synthesized response.');
+    rerender(
+      <ThreadCanvas
+        messages={[
+          finalMsg,
+          {
+            id: 'msg_hedge_1',
+            role: 'assistant',
+            content: 'Hedged winner response.',
+            createdAt: '2026-12-20T00:00:00Z',
+            mode: 'failover',
+            hedged: true,
+            hedge: { from: 'claude', to: 'antigravity', afterMs: 8000 },
+            routing: { requested: 'auto', resolved: 'failover', reason: 'simple lookup' },
+            contributions: [
+              { provider: 'antigravity', model: 'gemini-helium-low', effort: 'low', status: 'done', content: 'Fast reply.' },
+              { provider: 'claude', model: 'opus', effort: 'max', status: 'skipped', errorCode: 'hedge_lost', content: '' },
+            ],
+          },
+        ]}
+        catalog={DEFAULT_MODELS}
+        activeProjectName="NEXUS"
+        onUseStarter={() => {}}
+        onOpenDiffInDrawer={() => {}}
+      />
+    );
+    expect(screen.queryByText('Draft, refining...')).toBeNull();
+    expect(screen.queryByText('Provisional answer from Claude.')).toBeNull();
+    expect(screen.getByText('Final synthesized response.')).toBeTruthy();
+    expect(screen.getByText('backup started after 8s')).toBeTruthy();
+    expect(screen.getByText('hedged')).toBeTruthy();
+    expect(screen.getByText('cut to save time')).toBeTruthy();
+    expect(screen.queryByText('hedge_lost')).toBeNull();
+  });
+
+  it('handles fresh-chat-per-topic settings toggle, debounced topic-check hint, keep_context, and message topic chip', async () => {
+    const calls: Array<{ url: string; method: string; body?: Record<string, unknown> }> = [];
+    let topicShiftReturn = true;
+    const encoder = new TextEncoder();
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: RequestInit) => {
+        const u = String(url);
+        const method = (init?.method ?? 'GET').toUpperCase();
+        let parsedBody: Record<string, unknown> | undefined;
+        if (typeof init?.body === 'string') {
+          try {
+            parsedBody = JSON.parse(init.body) as Record<string, unknown>;
+          } catch {
+            // ignore
+          }
+        }
+        calls.push({ url: u, method, body: parsedBody });
+
+        if (u.endsWith('/api/v1/settings') && method === 'GET') {
+          return new Response(
+            JSON.stringify({
+              settings: {
+                routing_mode: 'autonomous',
+                auto_failover: true,
+                fresh_chat_per_topic: true,
+                max_workers_per_provider: 1,
+                retry_limit: 2,
+                cooldown_seconds: 60,
+                deadline_seconds: 900,
+                review_policy: 'cross_provider',
+                paid_api_fallback: false,
+                pause_all: false,
+                emergency_stop: false,
+                provider_order: ['claude', 'antigravity', 'codex'],
+              },
+              effective_provider_order: ['claude', 'antigravity', 'codex'],
+              routing_modes: ['autonomous', 'failover_chain'],
+            }),
+            { status: 200 }
+          );
+        }
+        if (u.endsWith('/api/v1/settings') && method === 'PUT') {
+          return new Response(JSON.stringify({ schema_version: 1, settings: parsedBody ?? {} }), { status: 200 });
+        }
+        if (u.includes('/api/models')) {
+          return new Response(JSON.stringify({ detail: 'Not found' }), { status: 404 });
+        }
+        if (u.includes('/api/threads?') || u.endsWith('/api/threads')) {
+          if (method === 'POST') {
+            return new Response(
+              JSON.stringify({
+                id: 'thr_fresh_new',
+                project_id: parsedBody?.project_id ?? 'nexus',
+                title: parsedBody?.title ?? 'New thread',
+                last_mode: 'council',
+                created_at: '2026-12-20T00:01:00Z',
+                updated_at: '2026-12-20T00:01:00Z',
+                message_count: 0,
+              }),
+              { status: 201 }
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              threads: [
+                {
+                  id: 'thr_existing',
+                  project_id: 'nexus',
+                  title: 'SQLite WAL comparison',
+                  last_mode: 'council',
+                  created_at: '2026-12-20T00:00:00Z',
+                  updated_at: '2026-12-20T00:00:00Z',
+                  message_count: 1,
+                },
+              ],
+            }),
+            { status: 200 }
+          );
+        }
+        if (u.endsWith('/api/threads/thr_existing')) {
+          return new Response(
+            JSON.stringify({
+              id: 'thr_existing',
+              project_id: 'nexus',
+              title: 'SQLite WAL comparison',
+              messages: [
+                {
+                  id: 'm1',
+                  prompt: 'Compare SQLite WAL vs Postgres',
+                  mode: 'council',
+                  created_at: '2026-12-20T00:00:00Z',
+                  status: 'done',
+                  topic: { shift: true, score: 0.01, reason: 'no overlap', fresh_context: true },
+                  agents: {
+                    claude: { model: 'sonnet', effort: 'medium', status: 'ok', text: 'SQLite WAL answer.' },
+                  },
+                  synthesis: { text: 'Stay on SQLite WAL.', basis: ['claude'] },
+                },
+              ],
+            }),
+            { status: 200 }
+          );
+        }
+        if (u.endsWith('/api/threads/thr_existing/topic-check')) {
+          return new Response(
+            JSON.stringify({
+              shift: topicShiftReturn,
+              score: topicShiftReturn ? 0.01 : 0.65,
+              reason: topicShiftReturn ? 'no overlap with recent conversation' : 'related to the recent conversation',
+              enabled: true,
+              project_id: 'nexus',
+            }),
+            { status: 200 }
+          );
+        }
+        if (u.endsWith('/api/threads/thr_existing/messages') && method === 'POST') {
+          return new Response(
+            JSON.stringify({
+              message_id: 'm2',
+              stream_url: '/api/threads/thr_existing/stream?message_id=m2',
+              status: 'queued',
+            }),
+            { status: 202 }
+          );
+        }
+        if (u.includes('/api/threads/thr_existing/stream')) {
+          const sse = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(
+                encoder.encode(
+                  'event: message_done\ndata: {"message":{"id":"m2","prompt":"Prompt kept here","mode":"council","created_at":"2026-12-20T00:02:00Z","status":"done","agents":{},"synthesis":{"text":"Kept in thread answer.","basis":["claude"]}}}\n\n'
+                )
+              );
+              controller.close();
+            },
+          });
+          return new Response(sse, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+        }
+        if (u.includes('/api/projects')) {
+          return new Response(JSON.stringify({ projects: [], total: 0, roots: [], last_scanned_at: '' }), { status: 200 });
+        }
+        if (u.includes('/api/v1/status')) {
+          return new Response(
+            JSON.stringify({
+              schema_version: 1,
+              service: 'nexus',
+              timestamp_utc: '',
+              source: 'live',
+              dispatch_ready: true,
+              dispatch_reason: 'ready',
+              paid_api_fallback: false,
+              pause_all: false,
+              emergency_stop: false,
+              pending_approvals: 0,
+              task_counts: { total: 0, done: 0, running: 0, queued: 0, blocked: 0 },
+              providers: [],
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            events: [],
+            providers: [],
+            auto_failover: true,
+            roles: [],
+            handoffs: [],
+            checkpoints: [],
+          }),
+          { status: 200 }
+        );
+      })
+    );
+
+    render(<App />);
+    // Stored message with message.topic shows chip + Move to new thread action
+    expect(await screen.findByText('New topic - fresh context')).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Move to new thread' })).toBeTruthy();
+
+    const box = screen.getByPlaceholderText(/Ask Claude, Antigravity, and Codex/i) as HTMLTextAreaElement;
+
+    // Case 1: follow-up (shift=false) -> no hint
+    topicShiftReturn = false;
+    fireEvent.change(box, { target: { value: 'Tell me more about that SQLite checkpoint behavior' } });
+    await vi.waitFor(
+      () => expect(calls.some((c) => c.url.includes('/topic-check'))).toBe(true),
+      { timeout: 2000 }
+    );
+    expect(screen.queryByText(/New topic - start a fresh thread\?/i)).toBeNull();
+
+    // Case 2: new topic (shift=true) -> hint appears, Keep here -> keep_context: true sent
+    topicShiftReturn = true;
+    fireEvent.change(box, { target: { value: 'Build a Kubernetes HPA manifest targeting CPU load' } });
+    expect(await screen.findByText(/New topic - start a fresh thread\?/i, {}, { timeout: 2000 })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Keep here' }));
+    expect(screen.queryByText(/New topic - start a fresh thread\?/i)).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Send prompt' }));
+    await vi.waitFor(() => {
+      const postMsg = calls.find((c) => c.url.endsWith('/api/threads/thr_existing/messages') && c.method === 'POST');
+      expect(postMsg?.body?.keep_context).toBe(true);
+    });
+
+    // Case 3: New thread button creates a thread in same project and moves typed prompt there
+    fireEvent.change(box, { target: { value: 'Design a Stripe billing webhook retry queue handler' } });
+    expect(await screen.findByText(/New topic - start a fresh thread\?/i, {}, { timeout: 2000 })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'New thread' }));
+    await vi.waitFor(() => {
+      const createCall = calls.find((c) => c.url.endsWith('/api/threads') && c.method === 'POST');
+      expect(createCall?.body?.project_id).toBe('nexus');
+    });
+    expect(box.value).toBe('Design a Stripe billing webhook retry queue handler');
+
+    // Case 4: Settings toggle calls PUT /api/v1/settings with fresh_chat_per_topic: false
+    fireEvent.click(screen.getByRole('button', { name: /Open system and failover status/i }));
+    const toggle = await screen.findByRole('switch', { name: 'Fresh chat per topic' });
+    fireEvent.click(toggle);
+    await vi.waitFor(() => {
+      const putSettings = calls.find((c) => c.url.endsWith('/api/v1/settings') && c.method === 'PUT');
+      expect(putSettings?.body?.fresh_chat_per_topic).toBe(false);
+    });
+  });
+
+  it('renders GFM Markdown tables cleanly without breaking inline pipe prose', async () => {
+    const { MarkdownView } = await import('./components/MarkdownView');
+    const md = [
+      'Comparison summary:',
+      '| Dimension | SQLite (WAL) | Postgres |',
+      '| :--- | :---: | ---: |',
+      '| **Concurrency** | `BEGIN IMMEDIATE` \\| queued | Multi-writer MVCC |',
+      '| Setup | Zero external daemon | Needs [server](https://example.com) |',
+      '',
+      'Inline prose with A | B stays a paragraph.',
+    ].join('\n');
+    const { container } = render(<MarkdownView content={md} />);
+    const table = container.querySelector('table');
+    expect(table).toBeTruthy();
+    const headers = Array.from(container.querySelectorAll('thead th')).map((el) => el.textContent);
+    expect(headers).toEqual(['Dimension', 'SQLite (WAL)', 'Postgres']);
+    const cells = Array.from(container.querySelectorAll('tbody td'));
+    expect(cells.map((el) => el.textContent)).toEqual([
+      'Concurrency',
+      'BEGIN IMMEDIATE | queued',
+      'Multi-writer MVCC',
+      'Setup',
+      'Zero external daemon',
+      'Needs server',
+    ]);
+    expect((container.querySelectorAll('thead th')[1] as HTMLElement).style.textAlign).toBe('center');
+    expect((container.querySelectorAll('thead th')[2] as HTMLElement).style.textAlign).toBe('right');
+    expect(container.querySelectorAll('p').length).toBe(2);
+    expect(screen.getByText('Inline prose with A | B stays a paragraph.')).toBeTruthy();
+  });
+
+  it('shows optional GATE link to /exams/ in new window only when /api/exams/catalog reports available', async () => {
+    let examAvailable = false;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        const u = String(url);
+        if (u.includes('/api/exams/catalog')) {
+          return new Response(JSON.stringify({ available: examAvailable }), { status: 200 });
+        }
+        if (u.includes('/api/models') || u.includes('/api/threads')) {
+          return new Response(JSON.stringify({ detail: 'Not found' }), { status: 404 });
+        }
+        if (u.includes('/api/projects')) {
+          return new Response(
+            JSON.stringify({
+              projects: [
+                { project_id: 'nexus', name: 'NEXUS', root_path: 'C:\\Projects\\NEXUS', origin_source: 'codex', detected_stack: [], summary: '', worktrees: [], is_self: true, markers: [] },
+              ],
+              total: 1,
+              roots: [],
+              last_scanned_at: '',
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response(JSON.stringify({ providers: [], events: [], settings: {}, roles: [], handoffs: [], checkpoints: [] }), { status: 200 });
+      })
+    );
+
+    const { unmount } = render(<App />);
+    await screen.findByText('What should we build next?');
+    expect(screen.queryByRole('link', { name: /GATE/i })).toBeNull();
+
+    unmount();
+    examAvailable = true;
+    render(<App />);
+    const link = await screen.findByRole('link', { name: /GATE/i });
+    expect(link.getAttribute('href')).toBe('/exams/');
+    expect(link.getAttribute('target')).toBe('_blank');
+    expect(link.getAttribute('rel')).toContain('noopener');
+  });
 });

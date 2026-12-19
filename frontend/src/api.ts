@@ -49,6 +49,8 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   getHealth: () => request<{ status: string; projects_indexed: number }>('/health'),
+  getExamCatalog: (projectId: string) =>
+    request<{ available: boolean; url?: string }>(`/api/exams/catalog?project_id=${encodeURIComponent(projectId)}`),
   getProjectIndex: (q?: string) =>
     request<ProjectIndex>(`/api/projects${q ? `?q=${encodeURIComponent(q)}` : ''}`),
   rescanProjects: () => request<RescanReport>('/api/projects/rescan', { method: 'POST', body: JSON.stringify({}) }),

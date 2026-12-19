@@ -22,14 +22,14 @@ export class ErrorBoundary extends Component<Props, State> {
   render() {
     if (!this.state.error) return this.props.children;
     return (
-      <div className="flex min-h-screen items-center justify-center bg-[#0E0F12] p-6 text-zinc-100">
-        <div className="w-full max-w-md rounded-xl border border-[#282B36] bg-[#16181E] p-6">
+      <div className="flex min-h-screen items-center justify-center bg-nx-sunk p-6 text-zinc-100">
+        <div className="w-full max-w-md rounded-xl border border-nx-line2 bg-nx-raised p-6">
           <h1 className="text-base font-semibold text-zinc-100">NEXUS encountered a UI error</h1>
           <p className="mt-2 break-words font-mono text-xs text-red-300">{this.state.error.message}</p>
           <button
             type="button"
             onClick={() => window.location.reload()}
-            className="mt-4 rounded-lg border border-[#323645] bg-[#1F232D] px-3 py-1.5 text-xs font-medium text-zinc-100 transition-colors hover:bg-[#282D39]"
+            className="mt-4 rounded-lg border border-nx-line3 bg-nx-hover px-3 py-1.5 text-xs font-medium text-zinc-100 transition-colors hover:bg-nx-hover"
           >
             Reload window
           </button>

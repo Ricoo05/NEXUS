@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { PanelLeftOpen, PanelRightOpen, Search, X } from 'lucide-react';
+import { ExternalLink, PanelLeftOpen, PanelRightOpen, Search, X } from 'lucide-react';
 import { API_BASE, api } from './api';
 import { CommandPalette } from './components/CommandPalette';
 import { Composer } from './components/Composer';
@@ -22,6 +22,7 @@ import type {
 } from './types';
 import {
   cancelThreadMessage,
+  checkThreadTopic,
   createThread,
   deleteThread,
   fetchModelCatalog,
@@ -30,7 +31,8 @@ import {
   saveLocalThread,
   sendThreadPrompt,
 } from './v2Api';
-import type { ComposerConfig, FileDiffCard, ModelOption, ProviderExecutionMode, ProviderSelection, ThreadMessage, ThreadRecord } from './v2Types';
+import type { ComposerConfig, FileDiffCard, ModelOption, ProviderExecutionMode, ProviderSelection, ThreadMessage, ThreadRecord, TopicCheckResult } from './v2Types';
+import { safeLocalPath } from './safeUrl';
 
 const MAX_EVENTS = 500;
 const PROVIDER_ENABLED_KEY = 'nexus.v2.provider_enabled.v1';
@@ -108,6 +110,10 @@ export function App() {
   const [selectedDiff, setSelectedDiff] = useState<FileDiffCard | null>(null);
   const [failover, setFailover] = useState<FailoverOverview | null>(null);
   const [providerOrder, setProviderOrder] = useState<ProviderId[]>([...PROVIDER_IDS]);
+  const [freshChatPerTopic, setFreshChatPerTopic] = useState(true);
+  const [topicShiftHint, setTopicShiftHint] = useState<TopicCheckResult | null>(null);
+  const [keepContextOnce, setKeepContextOnce] = useState(false);
+  const [gateExamUrl, setGateExamUrl] = useState<string | null>(null);
   const [authReports, setAuthReports] = useState<Record<string, AuthCheckReport>>({});
   const [isolation, setIsolation] = useState<IsolationReport | null>(null);
   const [probing, setProbing] = useState(false);
@@ -134,6 +140,9 @@ export function App() {
     if (sg.status === 'fulfilled') {
       const ord = sg.value.effective_provider_order ?? sg.value.settings.provider_order;
       if (ord?.length) setProviderOrder(ord.filter((p): p is ProviderId => (PROVIDER_IDS as readonly string[]).includes(p)));
+      if (typeof sg.value.settings.fresh_chat_per_topic === 'boolean') {
+        setFreshChatPerTopic(sg.value.settings.fresh_chat_per_topic);
+      }
     }
     if (ev.status === 'fulfilled') setEvents(ev.value.events);
     if (ar.status === 'fulfilled') setAuthReports(ar.value.reports ?? {});
@@ -287,6 +296,68 @@ export function App() {
   }, [drawerOpen]);
 
   const activeThread = useMemo(() => threads.find((t) => t.id === activeThreadId) ?? null, [threads, activeThreadId]);
+
+  useEffect(() => {
+    setKeepContextOnce(false);
+    setTopicShiftHint(null);
+  }, [activeThreadId]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const targetProject =
+      activeProjectId !== ALL_PROJECTS
+        ? activeProjectId
+        : activeThread?.projectId && activeThread.projectId !== ALL_PROJECTS
+        ? activeThread.projectId
+        : ALL_PROJECTS;
+    void api
+      .getExamCatalog(targetProject)
+      .then((res) => {
+        if (cancelled) return;
+        if (res?.available) {
+          const raw = safeLocalPath(res.url, '/exams/');
+          setGateExamUrl(`${API_BASE}${raw}`);
+        } else {
+          setGateExamUrl(null);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setGateExamUrl(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeProjectId, activeThread?.projectId]);
+
+  useEffect(() => {
+    const trimmed = composerText.trim();
+    const words = trimmed ? trimmed.split(/\s+/).filter(Boolean).length : 0;
+    if (
+      sending ||
+      !freshChatPerTopic ||
+      keepContextOnce ||
+      !activeThread ||
+      activeThread.source !== 'live_api' ||
+      activeThread.messages.length === 0 ||
+      words < 6
+    ) {
+      setTopicShiftHint(null);
+      return;
+    }
+    let cancelled = false;
+    const targetProject = activeProjectId !== ALL_PROJECTS ? activeProjectId : undefined;
+    const timer = window.setTimeout(() => {
+      void checkThreadTopic(activeThread.id, trimmed, targetProject).then((res) => {
+        if (cancelled) return;
+        if (res && res.enabled && res.shift) setTopicShiftHint(res);
+        else setTopicShiftHint(null);
+      });
+    }, 400);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [composerText, activeThread, activeProjectId, freshChatPerTopic, keepContextOnce, sending]);
   const activeProject = useMemo(
     () => projects.find((p) => p.project_id === activeProjectId) ?? null,
     [projects, activeProjectId]
@@ -304,6 +375,9 @@ export function App() {
   const handleSend = async (overrideText?: string, simulate = false) => {
     const text = (overrideText ?? composerText).trim();
     if (!text || sending) return;
+    const sendWithKeepContext = keepContextOnce;
+    setKeepContextOnce(false);
+    setTopicShiftHint(null);
     if (!overrideText) setComposerText('');
     setSending(true);
     const controller = new AbortController();
@@ -357,7 +431,7 @@ export function App() {
             upsertThread({ ...withUser, messages: [...nextMsgs], updatedAt: new Date().toISOString() });
           },
         },
-        { simulate, signal: controller.signal }
+        { simulate, signal: controller.signal, keepContext: sendWithKeepContext }
       );
 
       const finalMsgs = withUser.messages.some((m) => m.id === finalAssistant.id)
@@ -423,6 +497,67 @@ export function App() {
     }
   };
 
+  const handleToggleFreshChatPerTopic = async () => {
+    const next = !freshChatPerTopic;
+    setFreshChatPerTopic(next);
+    if (!next) setTopicShiftHint(null);
+    try {
+      await api.updateSettings({ fresh_chat_per_topic: next });
+      await refreshCore();
+      notify('info', `Fresh chat per topic ${next ? 'enabled' : 'disabled'}.`);
+    } catch (err) {
+      setFreshChatPerTopic(!next);
+      notify('error', err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleStartFreshThreadFromHint = async () => {
+    const text = composerText.trim();
+    const project = activeThread?.projectId ?? activeProjectId;
+    const title = text.length > 48 ? `${text.slice(0, 48)}…` : (text || 'New topic');
+    try {
+      const created = await createThread(project, title, composerConfig.mode);
+      setThreads((prev) => [created, ...prev.filter((t) => t.id !== created.id)]);
+      setActiveThreadId(created.id);
+      setTopicShiftHint(null);
+      setKeepContextOnce(false);
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleKeepHere = () => {
+    setKeepContextOnce(true);
+    setTopicShiftHint(null);
+  };
+
+  const handleMoveToNewThread = async (promptText: string, assistantMsg: ThreadMessage) => {
+    const proj = assistantMsg.projectId ?? activeThread?.projectId ?? activeProjectId;
+    const title = promptText.trim().length > 48 ? `${promptText.trim().slice(0, 48)}…` : (promptText.trim() || 'New topic');
+    try {
+      const created = await createThread(proj, title, assistantMsg.mode ?? composerConfig.mode);
+      const movedUser: ThreadMessage = {
+        id: `${assistantMsg.id}-user`,
+        role: 'user',
+        content: promptText,
+        createdAt: assistantMsg.createdAt,
+        mode: assistantMsg.mode,
+        projectId: proj,
+      };
+      const movedAsst: ThreadMessage = { ...assistantMsg, topic: undefined };
+      upsertThread({
+        ...created,
+        messages: [movedUser, movedAsst],
+        messageCount: 1,
+        updatedAt: new Date().toISOString(),
+      });
+      setActiveThreadId(created.id);
+      notify('info', `Moved topic to new thread "${title}".`);
+    } catch (err) {
+      notify('error', err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const handleRunAuthCheck = async () => {
     try {
       const res = await api.runAuthCheck();
@@ -463,7 +598,7 @@ export function App() {
   };
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-[#0E0F12] text-zinc-100">
+    <div className="flex h-screen w-screen overflow-hidden bg-transparent text-zinc-100">
       {/* Left Collapsible Sidebar */}
       <Sidebar
         collapsed={sidebarCollapsed}
@@ -498,7 +633,7 @@ export function App() {
       {/* Main Center Column */}
       <div className="flex min-w-0 flex-1 flex-col">
         {/* Quiet 44px Header */}
-        <header className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-[#1B1E26] px-3">
+        <header className="flex h-12 shrink-0 items-center justify-between gap-2 border-b border-white/[0.06] px-4">
           <div className="flex min-w-0 items-center gap-2">
             {sidebarCollapsed && (
               <button
@@ -514,12 +649,24 @@ export function App() {
             <span className="truncate text-[13px] font-medium text-zinc-200">
               {activeThread?.title ?? 'New Thread'}
             </span>
-            <span className="hidden shrink-0 rounded-full border border-[#262932] bg-[#15171D] px-2 py-0.5 font-mono text-[10.5px] text-zinc-400 sm:inline">
+            <span className="hidden shrink-0 rounded-full border border-nx-line2 bg-nx-raised px-2 py-0.5 font-mono text-[10.5px] text-zinc-400 sm:inline">
               @{activeProjectName}
             </span>
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5">
+            {gateExamUrl && (
+              <a
+                href={gateExamUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                title="Open GATE exams in new window"
+                className="inline-flex items-center gap-1 rounded-md border border-nx-line2 bg-nx-raised px-2 py-1 text-[11px] font-medium text-zinc-200 transition-colors hover:border-nx-line3 hover:bg-nx-hover"
+              >
+                <span>GATE</span>
+                <ExternalLink className="h-3 w-3 text-zinc-400" />
+              </a>
+            )}
             {status && !status.dispatch_ready && (
               <button
                 type="button"
@@ -534,7 +681,7 @@ export function App() {
               onClick={() => setPaletteOpen(true)}
               title="Command palette (Ctrl+K)"
               aria-label="Open command palette"
-              className="inline-flex items-center gap-1.5 rounded-md border border-[#252832] bg-[#15171D] px-2 py-1 text-[11px] text-zinc-400 transition-colors hover:border-[#343846] hover:text-zinc-200"
+              className="inline-flex items-center gap-1.5 rounded-md border border-nx-line2 bg-nx-raised px-2 py-1 text-[11px] text-zinc-400 transition-colors hover:border-nx-line3 hover:text-zinc-200"
             >
               <Search className="h-3 w-3" />
               <span className="hidden sm:inline">Ctrl+K</span>
@@ -560,7 +707,7 @@ export function App() {
               className={`flex w-full items-center justify-between gap-2 rounded-lg border px-3 py-1.5 text-xs ${
                 toast.kind === 'error'
                   ? 'border-red-500/30 bg-red-500/10 text-red-200'
-                  : 'border-[#282B36] bg-[#16181E] text-zinc-300'
+                  : 'border-nx-line2 bg-nx-raised text-zinc-300'
               }`}
             >
               <span className="truncate">{toast.text}</span>
@@ -568,7 +715,7 @@ export function App() {
                 type="button"
                 onClick={() => setToast(null)}
                 aria-label="Dismiss notification"
-                className="shrink-0 text-zinc-500 hover:text-zinc-200"
+                className="shrink-0 text-zinc-400 hover:text-zinc-200"
               >
                 <X className="h-3.5 w-3.5" />
               </button>
@@ -587,12 +734,19 @@ export function App() {
             openDrawerTab('diffs');
           }}
           onRetrySimulated={(prompt) => void handleSend(prompt, true)}
+          onMoveToNewThread={(promptText, assistantMsg) => void handleMoveToNewThread(promptText, assistantMsg)}
         />
 
         {/* Sleek Bottom Composer */}
         <Composer
           value={composerText}
-          onChange={setComposerText}
+          onChange={(next) => {
+            setComposerText(next);
+            if (!next.trim()) {
+              setTopicShiftHint(null);
+              setKeepContextOnce(false);
+            }
+          }}
           onSend={() => void handleSend()}
           onStop={handleStop}
           sending={sending}
@@ -609,6 +763,9 @@ export function App() {
           projects={projects}
           activeProjectId={activeProjectId}
           onSelectProject={setActiveProjectId}
+          topicShiftHint={topicShiftHint}
+          onStartFreshThread={() => void handleStartFreshThreadFromHint()}
+          onKeepHere={handleKeepHere}
         />
       </div>
 
@@ -626,6 +783,8 @@ export function App() {
         providerOrder={providerOrder}
         onReorderProviders={handleReorderProviders}
         onToggleAutoFailover={handleToggleAutoFailover}
+        freshChatPerTopic={freshChatPerTopic}
+        onToggleFreshChatPerTopic={handleToggleFreshChatPerTopic}
         onPauseProvider={async (id) => {
           await api.pauseProvider(id);
           await refreshCore();

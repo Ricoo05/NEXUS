@@ -31,6 +31,9 @@ interface Props {
   projects: ProjectManifest[];
   activeProjectId: string;
   onSelectProject: (id: string) => void;
+  topicShiftHint?: { reason?: string; score?: number } | null;
+  onStartFreshThread?: () => void;
+  onKeepHere?: () => void;
 }
 
 export function Composer({
@@ -49,6 +52,9 @@ export function Composer({
   projects,
   activeProjectId,
   onSelectProject,
+  topicShiftHint,
+  onStartFreshThread,
+  onKeepHere,
 }: Props) {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const [openMenu, setOpenMenu] = useState<'mode' | 'models' | 'project' | null>(null);
@@ -126,12 +132,39 @@ export function Composer({
 
   return (
     <div className="shrink-0 px-4 pb-4 pt-2" ref={menuRef}>
-      <div className="relative mx-auto w-full max-w-[860px] rounded-2xl border border-[#282B36] bg-[#16181E] shadow-lg transition-colors focus-within:border-[#3A3F4E]">
+      {topicShiftHint && (
+        <div
+          role="status"
+          className="nx-rise mx-auto mb-2 flex w-full max-w-[860px] flex-wrap items-center justify-between gap-2 rounded-xl border border-nx-line2 bg-nx-panel px-3.5 py-2 text-[12px] text-zinc-200"
+        >
+          <span className="min-w-0 truncate">
+            New topic - start a fresh thread?
+            {topicShiftHint.reason && <span className="ml-2 font-mono text-[10.5px] text-zinc-400">({topicShiftHint.reason})</span>}
+          </span>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              onClick={onStartFreshThread}
+              className="rounded-lg border border-nx-line3 bg-nx-hi px-2.5 py-1 text-[11.5px] font-medium text-zinc-100 transition-colors hover:bg-nx-hover"
+            >
+              New thread
+            </button>
+            <button
+              type="button"
+              onClick={onKeepHere}
+              className="rounded-lg border border-nx-line2 bg-transparent px-2.5 py-1 text-[11.5px] text-zinc-300 transition-colors hover:border-nx-line3 hover:text-zinc-100"
+            >
+              Keep here
+            </button>
+          </div>
+        </div>
+      )}
+      <div className="nx-composer mx-auto w-full max-w-[860px]">
         {/* Popovers */}
         {openMenu === 'mode' && (
           <div
             role="menu"
-            className="absolute bottom-[calc(100%+8px)] left-2 z-30 w-72 rounded-xl border border-[#2A2E39] bg-[#181B22] p-1.5 shadow-2xl"
+            className="absolute bottom-[calc(100%+8px)] left-2 z-30 w-72 rounded-xl border border-nx-line2 bg-nx-raised p-1.5 shadow-2xl"
           >
             {EXECUTION_MODES.map((m) => {
               const selected = m.id === config.mode;
@@ -149,7 +182,7 @@ export function Composer({
                 >
                   <div className="min-w-0 flex-1">
                     <div className="text-[12.5px] font-medium">{m.label}</div>
-                    <div className="mt-0.5 text-[11px] leading-snug text-zinc-500">{m.description}</div>
+                    <div className="mt-0.5 text-[11px] leading-snug text-zinc-400">{m.description}</div>
                   </div>
                   {selected && <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-400" />}
                 </button>
@@ -162,11 +195,11 @@ export function Composer({
           <div
             role="dialog"
             aria-label="Model and reasoning effort"
-            className="absolute bottom-[calc(100%+8px)] left-2 z-30 w-[440px] max-w-[calc(100vw-2rem)] rounded-xl border border-[#2A2E39] bg-[#181B22] p-3.5 shadow-2xl"
+            className="absolute bottom-[calc(100%+8px)] left-2 z-30 w-[440px] max-w-[calc(100vw-2rem)] rounded-xl border border-nx-line2 bg-nx-raised p-3.5 shadow-2xl"
           >
             <div className="mb-2.5 flex items-center justify-between">
               <span className="text-[12px] font-medium text-zinc-200">Models &amp; Reasoning Effort</span>
-              <span className="font-mono text-[10px] text-zinc-500">
+              <span className="font-mono text-[10px] text-zinc-400">
                 {catalogSource === 'live_api' ? 'live /api/models' : 'default catalog'}
               </span>
             </div>
@@ -183,7 +216,7 @@ export function Composer({
                     className={`rounded-lg border px-2 py-1.5 text-[11.5px] font-medium transition-colors ${
                       active
                         ? 'border-zinc-400/60 bg-white/10 text-zinc-100'
-                        : 'border-[#272B36] bg-[#13151B] text-zinc-400 hover:text-zinc-200'
+                        : 'border-nx-line2 bg-nx-panel text-zinc-400 hover:text-zinc-200'
                     }`}
                   >
                     {PRESETS[key].label}
@@ -207,7 +240,7 @@ export function Composer({
                 return (
                   <div
                     key={pid}
-                    className={`space-y-1.5 rounded-lg border px-2.5 py-2 ${activeOn ? 'border-[#232630] bg-[#12141A]' : 'border-[#1B1D24] bg-[#0F1014] opacity-75'}`}
+                    className={`space-y-1.5 rounded-lg border px-2.5 py-2 ${activeOn ? 'border-nx-line2 bg-nx-panel' : 'border-nx-line bg-nx-sunk opacity-75'}`}
                   >
                     <div className="flex flex-wrap items-center gap-2">
                       <label className="flex w-32 shrink-0 cursor-pointer items-center gap-2 text-left text-[12px] font-medium text-zinc-200">
@@ -224,7 +257,7 @@ export function Composer({
                           className="h-3.5 w-3.5 accent-emerald-500"
                         />
                         <span className={`h-2 w-2 rounded-full ${activeOn ? PROVIDER_DOT[pid] : 'bg-zinc-600'}`} />
-                        <span className={activeOn ? '' : 'text-zinc-500'}>{providerDisplay(pid)}</span>
+                        <span className={activeOn ? '' : 'text-zinc-400'}>{providerDisplay(pid)}</span>
                       </label>
 
                       <select
@@ -240,7 +273,7 @@ export function Composer({
                             setProviderField(pid, patch);
                           }
                         }}
-                        className="min-w-0 flex-1 rounded-md border border-[#2A2E3A] bg-[#0D0F13] px-2 py-1 text-[11.5px] text-zinc-200 focus:border-zinc-500 focus:outline-none"
+                        className="min-w-0 flex-1 rounded-md border border-nx-line2 bg-nx-sunk px-2 py-1 text-[11.5px] text-zinc-200 focus:border-zinc-500 focus:outline-none"
                       >
                         {list.map((m) => (
                           <option key={m.id} value={m.id}>
@@ -256,7 +289,7 @@ export function Composer({
                         aria-label={`${providerDisplay(pid)} effort`}
                         value={sel.effort}
                         onChange={(e) => setProviderField(pid, { effort: e.target.value as ReasoningEffort })}
-                        className="w-[82px] shrink-0 rounded-md border border-[#2A2E3A] bg-[#0D0F13] px-2 py-1 font-mono text-[11px] text-zinc-200 focus:border-zinc-500 focus:outline-none"
+                        className="w-[82px] shrink-0 rounded-md border border-nx-line2 bg-nx-sunk px-2 py-1 font-mono text-[11px] text-zinc-200 focus:border-zinc-500 focus:outline-none"
                       >
                         {(selectedModel?.efforts ?? EFFORT_LEVELS).map((ef) => (
                           <option key={ef} value={ef}>
@@ -265,7 +298,7 @@ export function Composer({
                         ))}
                       </select>
                     </div>
-                    <div className="flex items-center justify-between gap-2 pl-4 font-mono text-[9.5px] text-zinc-500">
+                    <div className="flex items-center justify-between gap-2 pl-4 font-mono text-[9.5px] text-zinc-400">
                       <span className="flex items-center gap-1.5">
                         <span>{execMode}</span>
                         {pHealth && (
@@ -290,7 +323,7 @@ export function Composer({
                             }
                           }
                         }}
-                        className="w-32 rounded border border-[#232630] bg-[#0B0D11] px-1.5 py-0.5 text-[9.5px] text-zinc-300 placeholder:text-zinc-600 focus:border-zinc-500 focus:outline-none"
+                        className="w-32 rounded border border-nx-line2 bg-nx-sunk px-1.5 py-0.5 text-[9.5px] text-zinc-300 placeholder:text-zinc-400 focus:border-zinc-500 focus:outline-none"
                       />
                     </div>
                   </div>
@@ -303,14 +336,14 @@ export function Composer({
         {openMenu === 'project' && (
           <div
             role="menu"
-            className="absolute bottom-[calc(100%+8px)] left-2 z-30 w-72 rounded-xl border border-[#2A2E39] bg-[#181B22] p-2 shadow-2xl"
+            className="absolute bottom-[calc(100%+8px)] left-2 z-30 w-72 rounded-xl border border-nx-line2 bg-nx-raised p-2 shadow-2xl"
           >
             <input
               aria-label="Filter project scope"
               value={projFilter}
               onChange={(e) => setProjFilter(e.target.value)}
               placeholder="Switch project scope…"
-              className="mb-1.5 w-full rounded-lg border border-[#262934] bg-[#0E1014] px-2.5 py-1.5 text-[12px] text-zinc-100 placeholder:text-zinc-600 focus:outline-none"
+              className="mb-1.5 w-full rounded-lg border border-nx-line2 bg-nx-sunk px-2.5 py-1.5 text-[12px] text-zinc-100 placeholder:text-zinc-400 focus:outline-none"
             />
             <div className="max-h-56 space-y-0.5 overflow-y-auto">
               <button
@@ -334,7 +367,7 @@ export function Composer({
                   }}
                   className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[12px] text-zinc-300 hover:bg-white/[0.06]"
                 >
-                  <FolderGit2 className="h-3.5 w-3.5 text-zinc-500" />
+                  <FolderGit2 className="h-3.5 w-3.5 text-zinc-400" />
                   <span className="truncate">@{p.name}</span>
                 </button>
               ))}
@@ -355,7 +388,7 @@ export function Composer({
             }
           }}
           placeholder={`Ask Claude, Antigravity, and Codex in @${activeProjectLabel}…`}
-          className="block max-h-[220px] w-full resize-none bg-transparent px-4 pt-3.5 pb-2 text-[14px] leading-relaxed text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
+          className="block max-h-[220px] w-full resize-none bg-transparent px-4 pt-3.5 pb-2 text-[14px] leading-relaxed text-zinc-100 placeholder:text-zinc-400 focus:outline-none"
         />
 
         {/* Inline Pill Bar */}
@@ -364,7 +397,7 @@ export function Composer({
             <button
               type="button"
               onClick={() => setOpenMenu((m) => (m === 'mode' ? null : 'mode'))}
-              className="inline-flex items-center gap-1 rounded-full border border-[#2A2E39] bg-[#1D2028] px-2.5 py-1 text-[11.5px] font-medium text-zinc-200 transition-colors hover:border-[#3A3F4E] hover:bg-[#232732]"
+              className="inline-flex items-center gap-1 rounded-full border border-nx-line2 bg-nx-hi px-2.5 py-1 text-[11.5px] font-medium text-zinc-200 transition-colors hover:border-nx-line3 hover:bg-nx-hover"
             >
               <span>{currentMode.short}</span>
               <ChevronDown className="h-3 w-3 text-zinc-400" />
@@ -373,7 +406,7 @@ export function Composer({
             <button
               type="button"
               onClick={() => setOpenMenu((m) => (m === 'models' ? null : 'models'))}
-              className="inline-flex items-center gap-1.5 rounded-full border border-[#2A2E39] bg-[#1D2028] px-2.5 py-1 text-[11.5px] text-zinc-300 transition-colors hover:border-[#3A3F4E] hover:bg-[#232732]"
+              className="inline-flex items-center gap-1.5 rounded-full border border-nx-line2 bg-nx-hi px-2.5 py-1 text-[11.5px] text-zinc-300 transition-colors hover:border-nx-line3 hover:bg-nx-hover"
             >
               <SlidersHorizontal className="h-3 w-3 text-zinc-400" />
               <span className="truncate">{summaryPill}</span>
@@ -382,7 +415,7 @@ export function Composer({
             <button
               type="button"
               onClick={() => setOpenMenu((m) => (m === 'project' ? null : 'project'))}
-              className="inline-flex items-center gap-1 rounded-full border border-[#262933] bg-transparent px-2.5 py-1 font-mono text-[11px] text-zinc-400 transition-colors hover:border-[#3A3F4E] hover:bg-white/[0.04] hover:text-zinc-200"
+              className="inline-flex items-center gap-1 rounded-full border border-nx-line2 bg-transparent px-2.5 py-1 font-mono text-[11px] text-zinc-400 transition-colors hover:border-nx-line3 hover:bg-white/[0.04] hover:text-zinc-200"
             >
               <span className="truncate">@{activeProjectLabel}</span>
             </button>
@@ -403,7 +436,7 @@ export function Composer({
               onClick={onSend}
               disabled={!value.trim()}
               aria-label="Send prompt"
-              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-zinc-100 text-zinc-950 transition-colors hover:bg-white disabled:bg-zinc-700 disabled:text-zinc-400"
+              className="nx-send flex h-8 w-8 shrink-0 items-center justify-center rounded-full"
             >
               <ArrowUp className="h-4 w-4" />
             </button>

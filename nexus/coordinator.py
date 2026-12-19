@@ -10,9 +10,8 @@ from typing import Any
 
 from .adapters import AntigravityAdapter, ClaudeAdapter, CodexAdapter, SimulatedAdapter
 from . import model_catalog
-from .council import CliRunner, Gate, LaunchSpec, Launcher, Orchestrator, SimulatedRunner, ThreadStore
+from .council import CliRunner, Gate, Launcher, Orchestrator, SimulatedRunner, ThreadStore
 from .events_parser import parse_provider_stream
-from .execution_mode import ProviderExecutionMode, require_execution_mode
 from .failover import FailoverController
 from . import projects as projects_mod
 from .planning import Task as PlanTask, normalized_path, ready_candidates, scopes_overlap
@@ -111,7 +110,8 @@ class Coordinator:
 
         def _check_one(pid: str) -> tuple[str, dict[str, Any], dict[str, Any]]:
             try:
-                raw = probe_isolated_auth(pid, local_tools=self.local_tools)
+                raw = probe_isolated_auth(pid, local_tools=self.local_tools, profile_root=self.profile_root,
+                                          executable=self.adapters[pid].executable)
             except Exception as exc:  # AppContainer is Windows-only; never crash the API on a failed probe
                 raw = {"provider": pid, "authentication": "unknown", "credentials_copied": False,
                        "error": f"{type(exc).__name__}: {exc}"}
@@ -201,73 +201,30 @@ class Coordinator:
         self._orchestrator = None
 
     def make_appcontainer_launcher(self) -> Launcher:
-        """Return a Launcher that runs provider CLIs inside their hardened persistent Windows AppContainer.
-
-        Enforces `ProviderExecutionMode.LOCAL_CLI`, zero foreign ACEs, sanitized env (paid API keys stripped),
-        and Job Object process-tree cleanup. Never copies host credentials.
-        """
-        from contextlib import nullcontext
-        from .auth_setup import _prepare_profile_dir, default_profile_root
-        from .isolation import (
-            build_worker_env,
-            is_safe_project_dir,
-            persistent_appcontainer_profile,
-            run_in_appcontainer,
-            scoped_project_acl,
-        )
-
-        profile_root = self.profile_root or default_profile_root()
-
-        def _launch(spec: LaunchSpec, on_line: Any) -> int:
-            adapter = self.adapters.get(spec.provider)
-            if adapter is None:
-                raise ValueError(f"unknown provider: {spec.provider}")
-            require_execution_mode(adapter, ProviderExecutionMode.LOCAL_CLI)
-            mode = spec.access_mode if spec.access_mode in {"read", "write"} else "read"
-            with persistent_appcontainer_profile(f"nexus.auth.{spec.provider}") as (profile_name, ac_sid, sid_str):
-                profile_dir, foreign = _prepare_profile_dir(spec.provider, profile_root, sid_str)
-                if foreign:
-                    raise PermissionError(f"foreign AppContainer ACEs detected on {profile_dir}: {foreign}")
-                use_project = spec.cwd is not None and is_safe_project_dir(spec.cwd, profile_root=profile_root)
-                acl_ctx = (
-                    scoped_project_acl(spec.cwd, sid_str, mode=mode, profile_root=profile_root)
-                    if use_project and spec.cwd is not None
-                    else nullcontext(profile_dir)
-                )
-                with acl_ctx as cwd:
-                    env = build_worker_env(
-                        worker_home=profile_dir,
-                        allow_paid_api_env=False,
-                        safe_git_dir=(cwd if use_project else None),
-                    )
-                    res = run_in_appcontainer(
-                        spec.argv,
-                        cwd,
-                        profile_name=profile_name,
-                        ac_sid=ac_sid,
-                        sid_str=sid_str,
-                        env=env,
-                        allow_paid_api_env=False,
-                        allow_internet=True,
-                        timeout_seconds=float(max(spec.timeout_seconds, 1)),
-                        on_line=on_line,
-                        cancel_event=spec.cancel_event,
-                    )
-            if (res.exit_code != 0 or not res.stdout.strip()) and res.exit_code != 130 and res.stderr:
-                for line in res.stderr.splitlines():
-                    on_line(line)
-            return 124 if res.timed_out else res.exit_code
-
-        return _launch
+        from .provider_boundary import make_launcher
+        return make_launcher(self)
 
     def enable_live_dispatch_if_verified(self) -> dict[str, Any]:
-        """Run the real AppContainer boundary self-test; unlock live dispatch ONLY when `ok` is True."""
+        """Require real auth and OS checks for each installed worker identity."""
         from .isolation import verify_appcontainer_boundary
+        from .provider_boundary import verified_auth
 
-        try:
-            report = verify_appcontainer_boundary(check_outbound=False)
-        except Exception as exc:  # noqa: BLE001 - fail closed on any isolation error
-            report = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        self.isolation_verified_for_auth = False
+        self.install_launcher(None)
+
+        def check(pid):
+            if not verified_auth(self.auth_reports.get(pid, {}), pid):
+                return {"ok": False, "reason": "auth_unverified"}
+            try:
+                result = verify_appcontainer_boundary(check_outbound=False, provider=pid)
+                return {"ok": result.get("ok") is True and result.get("child_spawn_denied") is True,
+                        "checks": result.get("child_checks", {}), "spawn_denied": result.get("child_spawn_denied")}
+            except Exception as exc:
+                return {"ok": False, "reason": type(exc).__name__}
+
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            checks = dict(zip(self.adapters, pool.map(check, self.adapters)))
+        report = {"ok": all(r["ok"] for r in checks.values()), "providers": checks, "scope": "text_only"}
         self.isolation_preflight = report
         if report.get("ok") is True:
             self.isolation_verified_for_auth = True
@@ -281,9 +238,27 @@ class Coordinator:
 
     def probe_cli_flags(self) -> dict[str, dict[str, bool] | None]:
         """Zero-token: ``<cli> --help`` per provider, to learn which model/effort flags the installed CLI really has."""
+        from .auth_setup import default_profile_root
+        from .isolation import build_worker_env, persistent_appcontainer_profile, run_in_appcontainer
+
         results: dict[str, dict[str, bool] | None] = {}
         for provider, adapter in self.adapters.items():
-            support = model_catalog.probe_cli_flags(provider, getattr(adapter, "executable", None))
+            support = None
+            if adapter.executable and Path(adapter.executable).is_absolute():
+                try:
+                    with persistent_appcontainer_profile("nexus.auth." + provider) as (name, ac_sid, sid):
+                        home = (self.profile_root or default_profile_root()).resolve() / provider
+                        if home.is_dir() and home.resolve() == home.absolute():
+                            help_result = run_in_appcontainer(
+                                [adapter.executable, "--help"], home, profile_name=name, ac_sid=ac_sid,
+                                sid_str=sid, env=build_worker_env(worker_home=home), block_children=True,
+                                allow_internet=False, timeout_seconds=10,
+                            )
+                            if help_result.exit_code == 0:
+                                support = model_catalog.parse_help_for_flags(
+                                    provider, help_result.stdout + "\n" + help_result.stderr)
+                except (OSError, RuntimeError):
+                    pass
             results[provider] = support
             if support is not None:
                 self.flag_support[provider] = support
@@ -296,6 +271,8 @@ class Coordinator:
         return Gate(False, self.dispatch_reason if not self.dispatch_ready else "runner_unavailable")
 
     def _thread_project_context(self, project_id: str) -> str:
+        if project_id == "gate-cse-2027":
+            return "Private practice library. Never access exam papers, answer keys or drafts."
         try:
             return projects_mod.render_context_prompt(self.project_context(project_id))
         except Exception:  # noqa: BLE001 - advisory only; an unknown project must not break a thread
@@ -314,7 +291,10 @@ class Coordinator:
                 eligible=lambda: set(self.eligible_provider_ids()),
                 gate=self._council_gate,
                 project_context=self._thread_project_context,
-                worktree_for=lambda project_id, _provider, _part: projects_mod.resolve_project_root(self.store, project_id),
+                worktree_for=None,  # Providers receive text only, never a checkout or project ACE.
+                telemetry_load=self.store.load_provider_telemetry,
+                telemetry_save=self.store.save_provider_telemetry,
+                fresh_topic=lambda: bool(self.store.get_settings().get("fresh_chat_per_topic", True)),
             )
         return self._orchestrator
 

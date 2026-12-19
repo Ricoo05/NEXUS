@@ -211,8 +211,8 @@ try {
     if ($st.ExitCode -eq 0 -and $health) {
       Record 'launcher' 'PASS' "Start-NEXUS exit 0, server up on http://127.0.0.1:$Port/"
       Record 'launcher /health' 'PASS' "status=$($health.status) dispatch_ready=$($health.dispatch_ready) version=$($health.version)"
-      $null = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/api/projects/rescan" -Method Post -TimeoutSec 60
-      $ix = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/api/projects" -Method Get -TimeoutSec 20
+      $null = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/api/projects/rescan" -Method Post -TimeoutSec 60 -Headers (Get-NexusApiHeaders)
+      $ix = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/api/projects" -Method Get -TimeoutSec 20 -Headers (Get-NexusApiHeaders)
       $apiProjects = @($ix.projects)
       Record 'GET /api/projects' 'PASS' "$($ix.total) projects indexed"
       $ui = Invoke-WebRequest -Uri "http://127.0.0.1:$Port/" -UseBasicParsing -TimeoutSec 10

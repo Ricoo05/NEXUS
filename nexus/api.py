@@ -16,13 +16,15 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from .council import ApiError
+from .council import MAX_PROMPT_CHARS, ApiError
 from .coordinator import Coordinator
 from .isolation import verify_appcontainer_boundary
 from .planning import normalized_path
 from .projects import ALL_PROJECTS_IDS, LEDGER_CATEGORIES, infer_origin, path_key, validate_root_path
 from .router import ROUTING_MODES, parse_provider_order
 from .store import VALID_PROVIDERS, utc_now
+from .apiauth import ApiAuth, TokenAuth, install_auth_routes
+from .localguard import LocalGuard
 from .worktrees import inspect_repository
 
 _LOCAL_ORIGINS = [
@@ -115,6 +117,7 @@ class SettingsUpdate(BaseModel):
     deadline_seconds: int | None = Field(default=None, ge=30, le=7200)
     review_policy: str | None = None
     paid_api_fallback: bool | None = None
+    fresh_chat_per_topic: bool | None = None
     provider_order: list[str] | None = None
 
 
@@ -170,6 +173,9 @@ def create_app(
     auto_unlock_live: bool = False,
     auto_shutdown: bool = False,
     shutdown_callback: Callable[[], None] | None = None,
+    require_auth: bool = True,
+    api_token_path: Path | None = None,
+    rotate_api_token: bool = False,
 ) -> FastAPI:
     coordinator = Coordinator(database, local_tools=local_tools, provider_order=provider_order)
     # UI lifecycle tracking for single-window auto-close (grace windows avoid killing server on reload).
@@ -227,8 +233,8 @@ def create_app(
                     f_flags = pool.submit(coordinator.probe_cli_flags)
                     f_auth = pool.submit(coordinator.run_auth_checks)
                     f_flags.result()
-                    coordinator.enable_live_dispatch_if_verified()
                     f_auth.result()
+                    coordinator.enable_live_dispatch_if_verified()
             except Exception:  # noqa: BLE001 - fail closed without killing server
                 coordinator.isolation_verified_for_auth = False
             finally:
@@ -239,13 +245,29 @@ def create_app(
         coordinator.startup_complete = True
     failover = coordinator.failover
     app = FastAPI(title="NEXUS", version="0.3.0")
+    # Starlette stacks middleware last-added-outermost: LocalGuard -> CORS -> TokenAuth -> routes.
+    dist_for_auth = frontend_dist or (Path(os.environ["NEXUS_FRONTEND_DIST"]) if os.environ.get("NEXUS_FRONTEND_DIST") else None)
+    api_auth: ApiAuth | None = None
+    if require_auth:
+        api_auth = ApiAuth.load_or_create(api_token_path or (Path(database).parent / "api_token"), rotate=rotate_api_token)
+        app.add_middleware(TokenAuth, auth=api_auth, static_root=dist_for_auth if dist_for_auth and (Path(dist_for_auth) / "index.html").is_file() else None)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=_LOCAL_ORIGINS,
         allow_credentials=False,
         allow_methods=["GET", "POST", "PUT", "OPTIONS"],
-        allow_headers=["Content-Type", "Last-Event-ID"],
+        allow_headers=["Content-Type", "Last-Event-ID", "Authorization"],
     )
+    app.add_middleware(LocalGuard)  # outermost: reject foreign Host / cross-site Origin / oversized bodies before routing
+    if api_auth is not None:
+        install_auth_routes(app, api_auth)
+    else:  # embedded/test use only; the real entry point always requires a token
+        @app.get("/api/auth/status")
+        def auth_status_open() -> dict[str, Any]:
+            return {"auth_required": False, "authenticated": True}
+    app.state.api_auth = api_auth
+    from .exams import register_exam_routes
+    register_exam_routes(app, coordinator.store)
 
     @app.get("/health")
     def health() -> dict[str, Any]:
@@ -644,6 +666,37 @@ def create_app(
         except ApiError as exc:
             return _api_error(exc)
 
+    @app.get("/api/v1/quarantine")
+    def get_quarantine() -> dict[str, Any]:
+        """Projects that refuse live runs because a worker's teardown failed (sticky) or is still running (self-lifting)."""
+        return {"schema_version": 1, **coordinator.orchestrator.quarantine_status()}
+
+    @app.post("/api/v1/quarantine/clear")
+    def clear_quarantine(body: dict[str, Any] = Body(...)):
+        project_id = body.get("project_id")
+        if not isinstance(project_id, str) or not project_id or len(project_id) > 200:
+            return _api_error(ApiError(422, "invalid_request", details=[{"field": "project_id", "msg": "required string of at most 200 characters"}]))
+        cleared = coordinator.orchestrator.clear_quarantine(project_id)
+        coordinator.store.audit("operator", "quarantine.clear", project_id, "cleared" if cleared else "nothing to clear")
+        return {"project_id": project_id, "cleared": cleared}
+
+    @app.post("/api/threads/{thread_id}/topic-check")
+    def topic_check(thread_id: str, body: dict[str, Any] = Body(...)):
+        prompt, project_id = body.get("prompt"), body.get("project_id")
+        details: list[dict[str, str]] = []
+        if not isinstance(prompt, str) or not prompt.strip():
+            details.append({"field": "prompt", "msg": "required, non-empty string"})
+        elif len(prompt) > MAX_PROMPT_CHARS:
+            details.append({"field": "prompt", "msg": f"at most {MAX_PROMPT_CHARS} characters"})
+        if project_id is not None and (not isinstance(project_id, str) or len(project_id) > 200):
+            details.append({"field": "project_id", "msg": "must be a string of at most 200 characters"})
+        if details:
+            return _api_error(ApiError(422, "invalid_request", details=details))
+        try:
+            return coordinator.orchestrator.check_topic(thread_id, prompt, project_id)
+        except ApiError as exc:
+            return _api_error(exc)
+
     @app.post("/api/threads/{thread_id}/cancel")
     def cancel_thread_message(thread_id: str, body: dict[str, Any] = Body(default_factory=dict)):
         mid = body.get("message_id")
@@ -794,7 +847,7 @@ def create_app(
     @app.get("/api/v1/isolation/status")
     def isolation_status(run_probe: bool = Query(default=False)) -> dict[str, Any]:
         if not run_probe:
-            all_signed_in = bool(coordinator.auth_reports) and all(
+            all_signed_in = set(coordinator.auth_reports) == set(coordinator.adapters) and all(
                 r.get("authentication") == "signed_in" for r in coordinator.auth_reports.values()
             )
             return {

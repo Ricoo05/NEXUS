@@ -10,7 +10,7 @@ import unittest
 from contextlib import closing
 from concurrent.futures import ThreadPoolExecutor
 from urllib.error import HTTPError
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
 from nexus.store import Store
 
@@ -39,20 +39,28 @@ class BackendTests(unittest.TestCase):
             try:
                 for _ in range(50):
                     try:
-                        with urlopen(f"http://127.0.0.1:{port}/api/v1/status", timeout=1) as response:
-                            status = json.load(response)
+                        with urlopen(f"http://127.0.0.1:{port}/health", timeout=1) as response:  # public liveness probe
+                            self.assertEqual(json.load(response)["status"], "ok")
                         break
                     except OSError:
                         time.sleep(.1)
                 else:
                     self.fail("API did not start")
+                with self.assertRaises(HTTPError) as denied:  # per-install token is required for everything else
+                    urlopen(f"http://127.0.0.1:{port}/api/v1/status", timeout=2)
+                self.assertEqual(denied.exception.code, 401)
+                token = (Path(d) / "api_token").read_text(encoding="utf-8").strip()
+                def authed(path):
+                    return Request(f"http://127.0.0.1:{port}{path}", headers={"Authorization": f"Bearer {token}"})
+                with urlopen(authed("/api/v1/status"), timeout=2) as response:
+                    status = json.load(response)
                 self.assertFalse(status["dispatch_ready"])
                 self.assertEqual(status["dispatch_reason"], "isolation_unavailable")
                 self.assertTrue(all(p["quota"] == "unknown" for p in status["providers"]))
-                with urlopen(f"http://127.0.0.1:{port}/api/v1/tasks") as response:
+                with urlopen(authed("/api/v1/tasks")) as response:
                     self.assertEqual(json.load(response)["tasks"], [])
                 with self.assertRaises(HTTPError) as error:
-                    urlopen(f"http://127.0.0.1:{port}/api/v1/dispatch")
+                    urlopen(authed("/api/v1/dispatch"))
                 self.assertEqual(error.exception.code, 404)
             finally:
                 process.terminate()

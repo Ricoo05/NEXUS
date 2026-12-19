@@ -57,7 +57,7 @@ export function CommandPalette(props: PaletteProps) {
         role="dialog"
         aria-modal="true"
         aria-label="Command palette"
-        className="w-full max-w-lg overflow-hidden rounded-xl border border-[#2A2E3A] bg-[#15171D] shadow-2xl"
+        className="w-full max-w-lg overflow-hidden rounded-xl border border-nx-line2 bg-nx-raised shadow-2xl"
       >
         <Command
           label="NEXUS command palette"
@@ -69,12 +69,12 @@ export function CommandPalette(props: PaletteProps) {
           <Command.Input
             ref={inputRef}
             placeholder="Jump to a thread, project, or action…"
-            className="w-full border-b border-[#22252E] bg-transparent px-4 py-3 text-[13.5px] text-zinc-100 placeholder:text-zinc-500 focus:outline-none"
+            className="w-full border-b border-nx-line2 bg-transparent px-4 py-3 text-[13.5px] text-zinc-100 placeholder:text-zinc-400 focus:outline-none"
           />
           <Command.List className="max-h-[52vh] overflow-y-auto p-1.5">
-            <Command.Empty className="px-3 py-6 text-center text-xs text-zinc-500">No results found.</Command.Empty>
+            <Command.Empty className="px-3 py-6 text-center text-xs text-zinc-400">No results found.</Command.Empty>
 
-            <Command.Group heading="Actions" className="px-1 text-[10px] uppercase tracking-wider text-zinc-500 [&_[cmdk-group-heading]]:px-2.5 [&_[cmdk-group-heading]]:py-1.5">
+            <Command.Group heading="Actions" className="px-1 text-[10px] uppercase tracking-wider text-zinc-400 [&_[cmdk-group-heading]]:px-2.5 [&_[cmdk-group-heading]]:py-1.5">
               <Command.Item className={ITEM_CLS} onSelect={run(props.onNewThread)}>
                 <Plus className="h-3.5 w-3.5 text-zinc-400" /> New Thread
               </Command.Item>
@@ -101,7 +101,7 @@ export function CommandPalette(props: PaletteProps) {
               </Command.Item>
             </Command.Group>
 
-            <Command.Group heading="Modes" className="px-1 text-[10px] uppercase tracking-wider text-zinc-500 [&_[cmdk-group-heading]]:px-2.5 [&_[cmdk-group-heading]]:py-1.5">
+            <Command.Group heading="Modes" className="px-1 text-[10px] uppercase tracking-wider text-zinc-400 [&_[cmdk-group-heading]]:px-2.5 [&_[cmdk-group-heading]]:py-1.5">
               {EXECUTION_MODES.map((m) => (
                 <Command.Item key={m.id} className={ITEM_CLS} onSelect={run(() => props.onSelectMode(m.id))}>
                   <Sparkles className="h-3.5 w-3.5 text-zinc-400" /> Mode: {m.label}
@@ -110,7 +110,7 @@ export function CommandPalette(props: PaletteProps) {
             </Command.Group>
 
             {props.threads.length > 0 && (
-              <Command.Group heading="Threads" className="px-1 text-[10px] uppercase tracking-wider text-zinc-500 [&_[cmdk-group-heading]]:px-2.5 [&_[cmdk-group-heading]]:py-1.5">
+              <Command.Group heading="Threads" className="px-1 text-[10px] uppercase tracking-wider text-zinc-400 [&_[cmdk-group-heading]]:px-2.5 [&_[cmdk-group-heading]]:py-1.5">
                 {props.threads.slice(0, 15).map((t) => (
                   <Command.Item
                     key={t.id}
@@ -118,16 +118,16 @@ export function CommandPalette(props: PaletteProps) {
                     className={ITEM_CLS}
                     onSelect={run(() => props.onSelectThread(t.id))}
                   >
-                    <MessageSquare className="h-3.5 w-3.5 text-zinc-500" />
+                    <MessageSquare className="h-3.5 w-3.5 text-zinc-400" />
                     <span className="truncate">{t.title}</span>
-                    <span className="ml-auto font-mono text-[10px] text-zinc-600">{t.projectId}</span>
+                    <span className="ml-auto font-mono text-[10px] text-zinc-400">{t.projectId}</span>
                   </Command.Item>
                 ))}
               </Command.Group>
             )}
 
             {props.projects.length > 0 && (
-              <Command.Group heading="Projects" className="px-1 text-[10px] uppercase tracking-wider text-zinc-500 [&_[cmdk-group-heading]]:px-2.5 [&_[cmdk-group-heading]]:py-1.5">
+              <Command.Group heading="Projects" className="px-1 text-[10px] uppercase tracking-wider text-zinc-400 [&_[cmdk-group-heading]]:px-2.5 [&_[cmdk-group-heading]]:py-1.5">
                 {props.projects.slice(0, 30).map((p) => (
                   <Command.Item
                     key={p.id}
@@ -135,15 +135,15 @@ export function CommandPalette(props: PaletteProps) {
                     className={ITEM_CLS}
                     onSelect={run(() => props.onSelectProject(p.id))}
                   >
-                    <FolderGit2 className="h-3.5 w-3.5 text-zinc-500" />
+                    <FolderGit2 className="h-3.5 w-3.5 text-zinc-400" />
                     <span className="truncate">{p.label}</span>
-                    <span className="ml-auto font-mono text-[10px] text-zinc-600">{p.origin}</span>
+                    <span className="ml-auto font-mono text-[10px] text-zinc-400">{p.origin}</span>
                   </Command.Item>
                 ))}
               </Command.Group>
             )}
           </Command.List>
-          <div className="flex items-center justify-between border-t border-[#22252E] px-3.5 py-2 font-mono text-[10px] text-zinc-500">
+          <div className="flex items-center justify-between border-t border-nx-line2 px-3.5 py-2 font-mono text-[10px] text-zinc-400">
             <span>↑↓ navigate · ↵ select · esc close</span>
             <span>Ctrl+K</span>
           </div>

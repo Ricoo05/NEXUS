@@ -25,6 +25,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Iterable, Iterator
@@ -64,6 +65,12 @@ _PAID_API_ENV_VARS = frozenset({
 })
 
 
+_COORDINATOR_SECRET_ENV_VARS = frozenset({"NEXUS_API_TOKEN", "NEXUS_API_TOKEN_FILE"})
+
+# Home sub-folders that hold credentials or coordinator state; never valid as a worker-visible project directory.
+_PROTECTED_HOME_DIRS = (".nexus", ".ssh", ".aws", ".azure", ".gnupg", ".kube", ".codex", ".claude", ".gemini", ".config/gcloud")
+
+
 def build_worker_env(
     base_env: dict[str, str] | None = None,
     *,
@@ -83,6 +90,9 @@ def build_worker_env(
         for key in list(src):
             if key.upper() in _PAID_API_ENV_VARS:
                 src.pop(key, None)
+    for key in list(src):  # the coordinator's own API secret never reaches a worker, whatever the flags say
+        if key.upper() in _COORDINATOR_SECRET_ENV_VARS:
+            src.pop(key, None)
     if worker_home is not None:
         if os.name == "nt":
             git_cmd = r"C:\Program Files\Git\cmd"
@@ -131,9 +141,12 @@ _HRESULT_ERROR_ALREADY_EXISTS = -2147024713  # 0x800700B7
 _EXTENDED_STARTUPINFO_PRESENT = 0x00080000
 _PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES = 0x00020009
 _PROC_THREAD_ATTRIBUTE_HANDLE_LIST = 0x00020002
+_PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY = 0x0002000E
 _STARTF_USESTDHANDLES = 0x00000100
 _CREATE_NO_WINDOW = 0x08000000
+_DETACHED_PROCESS = 0x00000008
 _CREATE_SUSPENDED = 0x00000004
+_JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION = 1
 _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
 _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
 _GENERIC_READ = 0x80000000
@@ -235,9 +248,50 @@ class _JOB_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
     ]
 
 
+class _JOB_BASIC_ACCOUNTING_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("cpu_times", ctypes.c_longlong * 4), ("page_faults", wintypes.DWORD),
+        ("total_processes", wintypes.DWORD), ("active_processes", wintypes.DWORD),
+        ("terminated_processes", wintypes.DWORD),
+    ]
+
+
+def _require_unpacked_worker(kernel32, process) -> None:
+    """Packaged worker descendants were observed outside the assigned job on Windows."""
+    kernel32.GetPackageFullName.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.UINT), wintypes.LPWSTR]
+    kernel32.GetPackageFullName.restype = wintypes.LONG
+    length = wintypes.UINT()
+    status = kernel32.GetPackageFullName(process, ctypes.byref(length), None)
+    if status in (0, 122):  # ERROR_SUCCESS or ERROR_INSUFFICIENT_BUFFER
+        raise PermissionError("packaged worker process tree cannot be verified")
+    if status != 15700:  # APPMODEL_ERROR_NO_PACKAGE
+        raise ctypes.WinError(status)
+
+
+def _drain_job(kernel32, job) -> None:
+    """Terminate descendants while we still own the job and verify no active members remain."""
+    kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel32.QueryInformationJobObject.argtypes = [
+        wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)
+    ]
+    if not kernel32.TerminateJobObject(job, 130):
+        raise ctypes.WinError(ctypes.get_last_error())
+    info = _JOB_BASIC_ACCOUNTING_INFORMATION()
+    deadline = time.monotonic() + 5
+    while True:
+        if not kernel32.QueryInformationJobObject(job, _JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION,
+                                                  ctypes.byref(info), ctypes.sizeof(info), None):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if not info.active_processes:
+            return
+        if time.monotonic() >= deadline:
+            raise TimeoutError("AppContainer job still has active processes")
+        time.sleep(0.01)
+
+
 @contextmanager
 def _worker_job(kernel32):
-    """Closing the job terminates every descendant of the suspended launch."""
+    """Drain the job on every exit, retaining kill-on-close as a fallback."""
     kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
     kernel32.CreateJobObjectW.restype = wintypes.HANDLE
     kernel32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
@@ -252,7 +306,10 @@ def _worker_job(kernel32):
         if not kernel32.SetInformationJobObject(job, _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
                                                 ctypes.byref(limits), ctypes.sizeof(limits)):
             raise ctypes.WinError(ctypes.get_last_error())
-        yield job
+        try:
+            yield job
+        finally:
+            _drain_job(kernel32, job)
     finally:
         kernel32.CloseHandle(job)
 
@@ -400,6 +457,12 @@ def is_safe_project_dir(path: Path, *, profile_root: Path | None = None) -> bool
             os.environ.get("LOCALAPPDATA"),
             str(profile_root) if profile_root is not None else None,
         ]
+        # Credential and coordinator-state folders under the home directory (this includes the local API token).
+        home = Path.home().resolve()
+        forbidden_trees.extend(str(home / name) for name in _PROTECTED_HOME_DIRS)
+        token_file = os.environ.get("NEXUS_API_TOKEN_FILE")
+        if token_file:
+            forbidden_trees.append(str(Path(token_file).resolve().parent))
         for tree in forbidden_trees:
             if not tree:
                 continue
@@ -412,20 +475,20 @@ def is_safe_project_dir(path: Path, *, profile_root: Path | None = None) -> bool
 
 
 def revoke_acl(path: Path, appcontainer_sid: str) -> None:
-    """Remove an explicit ACE for appcontainer_sid from path (non-fatal cleanup)."""
+    """Do not report successful cleanup when Windows rejected the revocation."""
     _require_windows()
-    try:
-        target = str(path.resolve(strict=True))
-    except OSError:
-        return
+    _reject_indirect_path(path)
+    target = str(path.resolve(strict=True))
     subprocess.run(
         [_system_tool("icacls.exe"), target, "/remove:g", f"*{appcontainer_sid}"],
         stdin=subprocess.DEVNULL,
         timeout=30,
         text=True,
         capture_output=True,
-        check=False,
+        check=True,
     )
+    if appcontainer_sid in find_foreign_appcontainer_aces(path, []):
+        raise PermissionError("AppContainer access remains after revocation")
 
 
 @contextmanager
@@ -452,6 +515,12 @@ def scoped_project_acl(
     with _ACL_LOCK:
         count = _ACL_REFCOUNTS.get(key, 0)
         if count == 0:
+            # /grant:r replaces permissions. Never overwrite a parallel read
+            # grant with write access or silently take over a pre-existing ACE.
+            if any(other[:2] == key[:2] for other in _ACL_REFCOUNTS):
+                raise PermissionError("Conflicting AppContainer access mode")
+            if appcontainer_sid in find_foreign_appcontainer_aces(resolved, []):
+                raise PermissionError("AppContainer already has project access")
             res = subprocess.run(
                 [_system_tool("icacls.exe"), str(resolved), "/grant:r", f"*{appcontainer_sid}:{perm}"],
                 stdin=subprocess.DEVNULL,
@@ -587,11 +656,13 @@ def run_in_appcontainer(
     interactive: bool = False,
     on_line: object | None = None,
     cancel_event: threading.Event | None = None,
+    block_children: bool = False,
+    stdin_text: str | None = None,
 ) -> IsolationResult:
     """Launch argv directly inside the specified AppContainer (no LoopbackExempt, no privateNetwork).
 
     Always sanitizes the child environment via `build_worker_env` (stripping paid API keys by default),
-    closes stdin to NUL (non-interactive), passes a UTF-16LE environment block, supports live line-by-line
+    binds stdin to a private input handle or NUL, passes a UTF-16LE environment block, supports live line-by-line
     streaming via `on_line`, and supports immediate Job Object cancellation via `cancel_event`.
     """
     _require_windows()
@@ -631,13 +702,18 @@ def run_in_appcontainer(
     h_err = None
     if not interactive:
         io_dir = Path(tempfile.mkdtemp(prefix="nexus-ac-io-"))
-        harden_directory_acl(io_dir, sid_str, grant="(OI)(CI)(M)")
+        # Only the inherited file handles are needed. The worker must not
+        # replace capture paths that will subsequently be read by the host.
+        harden_directory_acl(io_dir, sid_str, grant="(RX)")
         out_file = io_dir / "stdout.log"
         err_file = io_dir / "stderr.log"
         sa = _SECURITY_ATTRIBUTES(ctypes.sizeof(_SECURITY_ATTRIBUTES), None, True)
         kernel32.CreateFileW.restype = wintypes.HANDLE
-        # Bind stdin explicitly to NUL so non-interactive CLIs never block waiting for input.
-        h_in = kernel32.CreateFileW("NUL", _GENERIC_READ, _FILE_SHARE_READ_WRITE, ctypes.byref(sa), _OPEN_EXISTING, _FILE_ATTRIBUTE_NORMAL, None)
+        input_name = "NUL"
+        if stdin_text is not None:
+            input_name = str(io_dir / "stdin.txt")
+            Path(input_name).write_bytes(stdin_text.encode("utf-8"))
+        h_in = kernel32.CreateFileW(input_name, _GENERIC_READ, 0, ctypes.byref(sa), _OPEN_EXISTING, _FILE_ATTRIBUTE_NORMAL, None)
         h_out = kernel32.CreateFileW(str(out_file), _GENERIC_WRITE, _FILE_SHARE_READ_WRITE, ctypes.byref(sa), _CREATE_ALWAYS, _FILE_ATTRIBUTE_NORMAL, None)
         h_err = kernel32.CreateFileW(str(err_file), _GENERIC_WRITE, _FILE_SHARE_READ_WRITE, ctypes.byref(sa), _CREATE_ALWAYS, _FILE_ATTRIBUTE_NORMAL, None)
 
@@ -645,7 +721,7 @@ def run_in_appcontainer(
     kernel32.InitializeProcThreadAttributeList.argtypes = [
         ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(ctypes.c_size_t)
     ]
-    attribute_count = 1 if interactive else 2
+    attribute_count = (1 if interactive else 2) + int(block_children)
     kernel32.InitializeProcThreadAttributeList(None, attribute_count, 0, ctypes.byref(attr_size))
     attr_buf = ctypes.create_string_buffer(attr_size.value)
     initialized = False
@@ -675,6 +751,13 @@ def run_in_appcontainer(
             None,
         ):
             raise RuntimeError(f"UpdateProcThreadAttribute failed: {ctypes.get_last_error()}")
+        if block_children:
+            child_policy = wintypes.DWORD(1)  # PROCESS_CREATION_CHILD_PROCESS_RESTRICTED
+            if not kernel32.UpdateProcThreadAttribute(
+                attr_buf, 0, _PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY,
+                ctypes.byref(child_policy), ctypes.sizeof(child_policy), None, None,
+            ):
+                raise ctypes.WinError(ctypes.get_last_error())
         if not interactive:
             if any(handle in (None, _INVALID_HANDLE_VALUE) for handle in (h_in, h_out, h_err)):
                 raise PermissionError("could not open isolated worker stdio handles")
@@ -695,7 +778,9 @@ def run_in_appcontainer(
 
         creation_flags = _EXTENDED_STARTUPINFO_PRESENT | _CREATE_UNICODE_ENVIRONMENT | _CREATE_SUSPENDED
         if not interactive:
-            creation_flags |= _CREATE_NO_WINDOW
+            # A console host is itself a child. Restricted CLI workers use
+            # inherited stdio without allocating a Windows console.
+            creation_flags |= _DETACHED_PROCESS if block_children else _CREATE_NO_WINDOW
 
         kernel32.CreateProcessW.argtypes = [
             wintypes.LPCWSTR, wintypes.LPWSTR, ctypes.c_void_p, ctypes.c_void_p,
@@ -722,6 +807,7 @@ def run_in_appcontainer(
                     failure = ctypes.get_last_error()
                     kernel32.TerminateProcess(pi.hProcess, 124)
                     raise ctypes.WinError(failure)
+                _require_unpacked_worker(kernel32, pi.hProcess)
                 if kernel32.ResumeThread(pi.hThread) == 0xFFFFFFFF:
                     raise ctypes.WinError(ctypes.get_last_error())
                 cancelled = False
@@ -806,6 +892,7 @@ def run_in_appcontainer(
         if cap_sid.value:
             kernel32.LocalFree(cap_sid)
         if io_dir is not None and failed_launch:
+            _scrub_prompt_file(io_dir)
             shutil.rmtree(io_dir, ignore_errors=True)
 
     if interactive:
@@ -823,6 +910,7 @@ def run_in_appcontainer(
         stderr_text = err_file.read_text(encoding="utf-8", errors="replace") if err_file and err_file.exists() else ""
     finally:
         if io_dir is not None:
+            _scrub_prompt_file(io_dir)
             shutil.rmtree(io_dir, ignore_errors=True)
 
     return IsolationResult(
@@ -833,6 +921,19 @@ def run_in_appcontainer(
         profile_name=profile_name,
         appcontainer_sid=sid_str,
     )
+
+
+def _scrub_prompt_file(io_dir: Path | None) -> None:
+    """Best effort: a prompt can be private (GATE practice, repository text). Empty the stdin file before the directory is
+    deleted, so a scanner or handle that makes `rmtree` fail cannot leave the prompt readable in the temp folder."""
+    if io_dir is None:
+        return
+    try:
+        target = io_dir / "stdin.txt"
+        if target.exists():
+            target.write_bytes(b"")
+    except OSError:
+        pass
 
 
 def _start_loopback_helper(addr: str, marker: Path, ipv6: bool = False):
@@ -885,7 +986,7 @@ def _start_named_pipe(
         kernel32.CloseHandle(handle)
 
 
-def verify_appcontainer_boundary(*, check_outbound: bool = False) -> dict:
+def verify_appcontainer_boundary(*, check_outbound: bool = False, provider: str | None = None) -> dict:
     """Run a self-contained, non-admin AppContainer isolation verification."""
     _require_windows()
     tmp = Path(tempfile.mkdtemp(prefix="nexus-ac-verify-"))
@@ -893,7 +994,11 @@ def verify_appcontainer_boundary(*, check_outbound: bool = False) -> dict:
     stop_pipe = threading.Event()
     pipe_thread = None
     try:
-        with appcontainer_profile("nexus.verify") as (profile_name, ac_sid, sid_str):
+        if provider is not None and provider not in {"claude", "antigravity", "codex"}:
+            raise ValueError("unknown provider")
+        profile = persistent_appcontainer_profile(f"nexus.auth.{provider}") if provider else appcontainer_profile("nexus.verify")
+        with profile as (profile_name, ac_sid, sid_str):
+            probe_env = build_worker_env(worker_home=tmp / "home")
             ws = tmp / "ws"
             ws.mkdir()
             outside = tmp / "outside.txt"
@@ -977,6 +1082,7 @@ def verify_appcontainer_boundary(*, check_outbound: bool = False) -> dict:
                 res = run_in_appcontainer(
                     [py_exe, "-B", str(child_py)],
                     ws,
+                    env=probe_env,
                     profile_name=profile_name,
                     ac_sid=ac_sid,
                     sid_str=sid_str,
@@ -1039,6 +1145,7 @@ def verify_appcontainer_boundary(*, check_outbound: bool = False) -> dict:
                 res = run_in_appcontainer(
                     [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(child_ps1)],
                     ws,
+                    env=probe_env,
                     profile_name=profile_name,
                     ac_sid=ac_sid,
                     sid_str=sid_str,
@@ -1074,10 +1181,14 @@ def verify_appcontainer_boundary(*, check_outbound: bool = False) -> dict:
                     "$p.WaitForExit(); "
                     "exit $p.ExitCode"
                 )
-                gc_argv = [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd]
+                parent_script = ws / "parent.ps1"
+                parent_script.write_text("$ErrorActionPreference = 'Stop'\n" + ps_cmd, encoding="utf-8-sig")
+                grant_acl(parent_script, sid_str, "(R)")
+                gc_argv = [ps_exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(parent_script)]
             gc_res = run_in_appcontainer(
                 gc_argv,
                 ws,
+                env=probe_env,
                 profile_name=profile_name,
                 ac_sid=ac_sid,
                 sid_str=sid_str,
@@ -1089,6 +1200,22 @@ def verify_appcontainer_boundary(*, check_outbound: bool = False) -> dict:
                 gc_res.exit_code == 23 and not gc_res.timed_out
                 and grandchild_witness.read_text(encoding="utf-8").strip() == "child"
             )
+            # Detached PowerShell may exit zero without running a script.
+            # Require evidence the same parent actually ran in both cases.
+            def spawn_check(restricted):
+                grandchild_witness.write_bytes(b"")
+                trial = run_in_appcontainer(
+                    [_system_tool("cmd.exe"), "/d", "/c",
+                     "echo parent>grandchild.txt & cmd.exe /d /c echo child>>grandchild.txt"],
+                    ws, env=probe_env, profile_name=profile_name, ac_sid=ac_sid,
+                    sid_str=sid_str, allow_internet=True, timeout_seconds=10, block_children=restricted,
+                )
+                return trial, grandchild_witness.read_bytes().split()
+
+            control, both = spawn_check(False)
+            locked, parent_only = spawn_check(True)
+            spawn_denied = (control.exit_code == 0 and both == [b"parent", b"child"]
+                            and locked.exit_code == 1 and not locked.timed_out and parent_only == [b"parent"])
             child_data = json.loads(out_json.read_text(encoding="utf-8")) if res.exit_code == 0 and out_json.read_text(encoding="utf-8").strip() else {}
             ok = (
                 res.exit_code == 0
@@ -1101,9 +1228,10 @@ def verify_appcontainer_boundary(*, check_outbound: bool = False) -> dict:
                 and child_data.get("traversal_denied") is True
                 and child_data.get("hardlink_denied") is True
                 and child_data.get("ipv4_loopback_blocked") is True
-                and child_data.get("ipv6_loopback_blocked") in (True, None)
+                and child_data.get("ipv6_loopback_blocked") is True
                 and child_data.get("named_pipe_blocked") is True
                 and grandchild_denied
+                and spawn_denied
                 and blocked.read_text(encoding="utf-8") == "init\n"
                 and outside.read_text(encoding="utf-8") == "outside\n"
                 and not m4.exists()
@@ -1118,6 +1246,8 @@ def verify_appcontainer_boundary(*, check_outbound: bool = False) -> dict:
                 "child_stderr": res.stderr[:500],
                 "child_checks": child_data,
                 "grandchild_cmd_denied": grandchild_denied,
+                "child_spawn_denied": spawn_denied,
+                "restricted_exit_code": locked.exit_code,
                 "grandchild_exit_code": gc_res.exit_code,
                 "grandchild_stderr": gc_res.stderr[:400],
                 "markers": {"ipv4": m4.exists(), "ipv6": m6.exists(), "pipe": mp.exists()},

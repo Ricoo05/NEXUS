@@ -16,6 +16,18 @@ export default {
           2: '#131925',
           border: '#20242B',
         },
+        // NEXUS theme tokens: one place (index.css :root) defines the palette.
+        nx: {
+          base: 'var(--nx-base)',
+          sunk: 'var(--nx-sunk)',
+          panel: 'var(--nx-panel)',
+          raised: 'var(--nx-raised)',
+          hi: 'var(--nx-hi)',
+          hover: 'var(--nx-hover)',
+          line: 'var(--nx-line)',
+          line2: 'var(--nx-line2)',
+          line3: 'var(--nx-line3)',
+        },
         // Provider signature accents.
         claude: '#E08A5E',
         antigravity: '#38BDF8',

@@ -7,6 +7,7 @@ import type {
   ExecutionModeV2,
   FailoverHop,
   FileDiffCard,
+  MessageRouting,
   ModelCatalogResponse,
   ModelOption,
   PresetKey,
@@ -14,8 +15,11 @@ import type {
   ProviderExecutionMode,
   ProviderSelection,
   ReasoningEffort,
+  SynthesisConsensus,
   ThreadMessage,
   ThreadRecord,
+  TopicCheckResult,
+  TopicMetadata,
 } from './v2Types';
 
 const LOCAL_THREADS_KEY = 'nexus.v2.threads.v2';
@@ -169,6 +173,57 @@ function normalizeContractThread(raw: Record<string, unknown>): ThreadRecord | n
   };
 }
 
+function parseRouting(raw: unknown): MessageRouting | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const r = raw as Record<string, unknown>;
+  if (typeof r.requested !== 'string' && typeof r.resolved !== 'string') return undefined;
+  const adjustments: Record<string, string> = {};
+  if (r.effort_adjustments && typeof r.effort_adjustments === 'object') {
+    for (const [k, v] of Object.entries(r.effort_adjustments as Record<string, unknown>)) {
+      if (typeof v === 'string' && v) adjustments[k] = v;
+    }
+  }
+  return {
+    requested: String(r.requested ?? 'auto'),
+    resolved: String(r.resolved ?? ''),
+    reason: String(r.reason ?? ''),
+    order: Array.isArray(r.order) ? r.order.map(String) : undefined,
+    effort_adjustments: Object.keys(adjustments).length ? adjustments : undefined,
+  };
+}
+
+function parseConsensus(raw: unknown): SynthesisConsensus | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const c = raw as Record<string, unknown>;
+  if (typeof c.score !== 'number' && typeof c.level !== 'string') return undefined;
+  const centrality: Record<string, number> = {};
+  if (c.centrality && typeof c.centrality === 'object') {
+    for (const [k, v] of Object.entries(c.centrality as Record<string, unknown>)) {
+      if (typeof v === 'number') centrality[k] = v;
+    }
+  }
+  return {
+    score: typeof c.score === 'number' ? c.score : 0,
+    level: String(c.level ?? 'single'),
+    central: typeof c.central === 'string' ? c.central : null,
+    outliers: Array.isArray(c.outliers) ? c.outliers.map(String) : [],
+    centrality: Object.keys(centrality).length ? centrality : undefined,
+  };
+}
+
+function parseTopic(raw: unknown): TopicMetadata | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const t = raw as Record<string, unknown>;
+  if (typeof t.shift !== 'boolean' && typeof t.fresh_context !== 'boolean') return undefined;
+  return {
+    shift: Boolean(t.shift),
+    score: typeof t.score === 'number' ? t.score : 0,
+    reason: typeof t.reason === 'string' ? t.reason : '',
+    fresh_context: Boolean(t.fresh_context),
+    new_thread_suggested: typeof t.new_thread_suggested === 'boolean' ? t.new_thread_suggested : undefined,
+  };
+}
+
 /** Expand a CONTRACT.md §2 message object (one turn = user prompt + synthesis/agents) into UI messages. */
 export function expandContractMessage(raw: Record<string, unknown>): ThreadMessage[] {
   const id = String(raw.id ?? `msg-${Date.now()}`);
@@ -228,6 +283,9 @@ export function expandContractMessage(raw: Record<string, unknown>): ThreadMessa
   }
 
   const status = String(raw.status ?? 'done');
+  const routing = parseRouting(raw.routing);
+  const consensus = parseConsensus(synth?.consensus);
+  const topic = parseTopic(raw.topic);
   const assistantMsg: ThreadMessage = {
     id,
     role: 'assistant',
@@ -239,6 +297,13 @@ export function expandContractMessage(raw: Record<string, unknown>): ThreadMessa
     simulated,
     contributions,
     synthesisBasis: synth && Array.isArray(synth.basis) ? synth.basis.map(String) : undefined,
+    routing,
+    consensus,
+    hedged: Boolean(synth?.hedged),
+    topic,
+    synthesizer: synth && typeof synth.synthesizer === 'string' ? synth.synthesizer : null,
+    skippedSynthesis: synth && typeof synth.skipped_synthesis === 'string' ? synth.skipped_synthesis : null,
+    degradedSynthesis: synth && typeof synth.degraded === 'string' ? synth.degraded : null,
     failover: Array.isArray(raw.failover) ? (raw.failover as FailoverHop[]) : undefined,
     diffs: diffs.length ? diffs : undefined,
     diffSummary: diffObj?.summary,
@@ -336,6 +401,34 @@ export interface StreamCallbacks {
   onMessageIdAssigned?: (messageId: string) => void;
 }
 
+export async function checkThreadTopic(
+  threadId: string,
+  prompt: string,
+  projectId?: string
+): Promise<TopicCheckResult | null> {
+  try {
+    const res = await fetch(`${API_BASE}/api/threads/${encodeURIComponent(threadId)}/topic-check`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        prompt,
+        ...(projectId ? { project_id: projectId } : {}),
+      }),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as Record<string, unknown>;
+    return {
+      shift: Boolean(data.shift),
+      score: typeof data.score === 'number' ? data.score : 0,
+      reason: typeof data.reason === 'string' ? data.reason : '',
+      enabled: data.enabled !== false,
+      project_id: typeof data.project_id === 'string' ? data.project_id : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Send a prompt per CONTRACT.md §3 & §4 (`POST /api/threads/{id}/messages` → 202 + `stream_url`).
  * - Handles `409 dispatch_unavailable` honestly without fabricating responses (UI offers Simulated Preview).
@@ -346,7 +439,7 @@ export async function sendThreadPrompt(
   prompt: string,
   config: ComposerConfig,
   callbacks: StreamCallbacks,
-  options?: { simulate?: boolean; signal?: AbortSignal }
+  options?: { simulate?: boolean; signal?: AbortSignal; keepContext?: boolean }
 ): Promise<ThreadMessage> {
   const simulate = Boolean(options?.simulate);
   const assistantId = `msg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -389,18 +482,31 @@ export async function sendThreadPrompt(
           provider_configs: config.providers,
           primary: config.primary,
           simulate,
+          ...(options?.keepContext ? { keep_context: true } : {}),
         }),
         signal: options?.signal,
       });
 
       if (res.status === 202 || res.ok) {
-        const body = (await res.json()) as { message_id?: string; stream_url?: string; simulated?: boolean };
+        const body = (await res.json()) as {
+          message_id?: string;
+          stream_url?: string;
+          simulated?: boolean;
+          new_thread_suggested?: boolean;
+          topic?: Record<string, unknown>;
+        };
         if (body.stream_url) {
           const realId = body.message_id ?? assistantId;
+          const initialTopic =
+            parseTopic(body.topic) ??
+            (body.new_thread_suggested
+              ? { shift: true, score: 0, reason: 'new topic', fresh_context: true, new_thread_suggested: true }
+              : undefined);
           const streamMsg: ThreadMessage = {
             ...initial,
             id: realId,
             simulated: Boolean(body.simulated ?? simulate),
+            topic: initialTopic,
           };
           if (realId !== assistantId && callbacks.onReplacePlaceholder) {
             callbacks.onReplacePlaceholder(assistantId, streamMsg);
@@ -517,7 +623,7 @@ export async function sendThreadPrompt(
 }
 
 /** Consume CONTRACT.md §4 SSE events cleanly via fetch stream (supports AbortSignal & exact event names). */
-async function consumeContractSse(
+export async function consumeContractSse(
   streamUrl: string,
   initial: ThreadMessage,
   callbacks: StreamCallbacks,
@@ -608,6 +714,31 @@ async function consumeContractSse(
           callbacks.onAssistantUpdate(current);
         }
         break;
+      case 'provisional_answer': {
+        if (!current.synthesisStarted) {
+          current = {
+            ...current,
+            content: String(data.text ?? ''),
+            provisional: true,
+            provisionalProvider: typeof data.provider === 'string' ? data.provider : undefined,
+            synthesisBasis: Array.isArray(data.basis) ? data.basis.map(String) : current.synthesisBasis,
+          };
+          callbacks.onAssistantUpdate(current);
+        }
+        break;
+      }
+      case 'hedge_started': {
+        current = {
+          ...current,
+          hedge: {
+            from: String(data.from ?? ''),
+            to: String(data.to ?? ''),
+            afterMs: Number(data.after_ms ?? 0),
+          },
+        };
+        callbacks.onAssistantUpdate(current);
+        break;
+      }
       case 'failover_triggered':
         current = {
           ...current,
@@ -628,19 +759,39 @@ async function consumeContractSse(
         current = { ...current, synthesisStarted: true };
         callbacks.onAssistantUpdate(current);
         break;
-      case 'synthesis_delta':
-        current = { ...current, synthesisStarted: true, content: current.content + String(data.text ?? '') };
-        callbacks.onAssistantUpdate(current);
-        break;
-      case 'synthesis_done':
+      case 'synthesis_delta': {
+        const baseContent = current.provisional ? '' : current.content;
         current = {
           ...current,
           synthesisStarted: true,
-          content: typeof data.text === 'string' && data.text ? data.text : current.content,
-          synthesisBasis: Array.isArray(data.basis) ? data.basis.map(String) : current.synthesisBasis,
+          provisional: false,
+          provisionalProvider: undefined,
+          content: baseContent + String(data.text ?? ''),
         };
         callbacks.onAssistantUpdate(current);
         break;
+      }
+      case 'synthesis_done': {
+        const consensus = parseConsensus(data.consensus);
+        const finalText = typeof data.text === 'string' && data.text
+          ? data.text
+          : (current.provisional ? '' : current.content);
+        current = {
+          ...current,
+          synthesisStarted: true,
+          provisional: false,
+          provisionalProvider: undefined,
+          hedged: typeof data.hedged === 'boolean' ? data.hedged : current.hedged,
+          content: finalText,
+          synthesisBasis: Array.isArray(data.basis) ? data.basis.map(String) : current.synthesisBasis,
+          consensus: consensus ?? current.consensus,
+          synthesizer: typeof data.synthesizer === 'string' ? data.synthesizer : current.synthesizer,
+          skippedSynthesis: typeof data.skipped_synthesis === 'string' ? data.skipped_synthesis : current.skippedSynthesis,
+          degradedSynthesis: typeof data.degraded === 'string' ? data.degraded : current.degradedSynthesis,
+        };
+        callbacks.onAssistantUpdate(current);
+        break;
+      }
       case 'diff_ready': {
         const diffObj = data.diff as { parts?: Array<Record<string, unknown>>; summary?: string } | undefined;
         if (diffObj?.parts) {
@@ -668,7 +819,9 @@ async function consumeContractSse(
         current = {
           ...current,
           errorText: errMsg,
-          content: current.content || errMsg,
+          provisional: false,
+          provisionalProvider: undefined,
+          content: (current.provisional ? '' : current.content) || errMsg,
           contributions: current.contributions?.map((c) => (c.status === 'thinking' ? { ...c, status: 'skipped' } : c)),
         };
         callbacks.onAssistantUpdate(current);
@@ -679,7 +832,7 @@ async function consumeContractSse(
           const expanded = expandContractMessage(data.message as Record<string, unknown>);
           const asst = expanded.find((m) => m.role === 'assistant');
           if (asst) {
-            const preservedContent = asst.content || current.errorText || current.content;
+            const preservedContent = asst.content || current.errorText || (current.provisional ? '' : current.content);
             const mergedContribs = (asst.contributions && asst.contributions.length > 0)
               ? asst.contributions
               : (current.contributions?.map((c) => (c.status === 'thinking' ? { ...c, status: 'skipped' as const } : c)) ?? []);
@@ -687,6 +840,11 @@ async function consumeContractSse(
               ...asst,
               content: preservedContent,
               errorText: current.errorText,
+              hedge: current.hedge,
+              hedged: asst.hedged || current.hedged,
+              topic: asst.topic ?? current.topic,
+              provisional: false,
+              provisionalProvider: undefined,
               contributions: mergedContribs,
               streaming: false,
             };
@@ -696,6 +854,9 @@ async function consumeContractSse(
         }
         current = {
           ...current,
+          provisional: false,
+          provisionalProvider: undefined,
+          content: current.provisional ? '' : current.content,
           streaming: false,
           contributions: current.contributions?.map((c) => (c.status === 'thinking' ? { ...c, status: 'skipped' } : c)),
         };
@@ -726,8 +887,10 @@ async function consumeContractSse(
     if (err instanceof DOMException && err.name === 'AbortError') {
       const cancelled: ThreadMessage = {
         ...current,
+        provisional: false,
+        provisionalProvider: undefined,
         streaming: false,
-        content: current.content || '_Cancelled._',
+        content: (current.provisional ? '' : current.content) || '_Cancelled._',
         contributions: current.contributions?.map((c) => (c.status === 'thinking' ? { ...c, status: 'skipped' } : c)),
       };
       callbacks.onAssistantUpdate(cancelled);
@@ -738,6 +901,9 @@ async function consumeContractSse(
 
   const finalMsg: ThreadMessage = {
     ...current,
+    provisional: false,
+    provisionalProvider: undefined,
+    content: current.provisional ? '' : current.content,
     streaming: false,
     contributions: current.contributions?.map((c) => (c.status === 'thinking' ? { ...c, status: 'skipped' } : c)),
   };

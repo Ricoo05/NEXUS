@@ -133,6 +133,7 @@ export interface NexusSettings {
   deadline_seconds: number;
   review_policy: string;
   paid_api_fallback: boolean;
+  fresh_chat_per_topic?: boolean;
   pause_all: boolean;
   emergency_stop: boolean;
   provider_order?: string[];

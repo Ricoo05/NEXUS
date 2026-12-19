@@ -201,7 +201,7 @@ class ApiTests(unittest.TestCase):
     def test_settings_provider_order_validation(self) -> None:
         from fastapi.testclient import TestClient
         with tempfile.TemporaryDirectory() as tmp:
-            client = TestClient(create_app(Path(tmp) / "a.sqlite3"))
+            client = TestClient(create_app(Path(tmp) / "a.sqlite3", require_auth=False))
             ok = client.put("/api/v1/settings", json={"provider_order": ["codex", "claude"]})
             self.assertEqual(ok.status_code, 200)
             self.assertEqual(ok.json()["settings"]["provider_order"], ["codex", "claude", "antigravity"])

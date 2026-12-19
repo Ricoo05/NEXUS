@@ -4,6 +4,7 @@ import type { ComposerConfig, ExecutionModeV2, ModelOption, ProviderSelection, R
 export const EFFORT_LEVELS: readonly ReasoningEffort[] = ['low', 'medium', 'high', 'xhigh', 'max'];
 
 export const EXECUTION_MODES: Array<{ id: ExecutionModeV2; label: string; short: string; description: string }> = [
+  { id: 'auto', label: 'Adaptive (Auto)', short: 'Auto', description: 'NEXUS picks single, failover, council or split and tunes effort per task, then merges answers by consensus.' },
   { id: 'council', label: 'Combined (Council)', short: 'Combined', description: 'All enabled AIs collaborate and synthesize one unified response.' },
   { id: 'parallel_split', label: '3-Way Split', short: '3-Way Split', description: 'Split independent subtasks across Claude, Antigravity, and Codex.' },
   { id: 'failover', label: 'Auto Failover', short: 'Auto Failover', description: 'Route to primary healthy provider; fail over down the chain on outage.' },

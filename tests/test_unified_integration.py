@@ -1,6 +1,8 @@
 """Unified V2 integration tests covering the 4 merge seams (zero live provider calls)."""
 from __future__ import annotations
 
+import sys
+
 from pathlib import Path
 import tempfile
 import unittest
@@ -59,11 +61,20 @@ class UnifiedIntegrationTests(unittest.TestCase):
                 self.assertFalse(coord.dispatch_ready)
                 self.assertIsNone(coord._launcher)
 
-            with mock.patch("nexus.isolation.verify_appcontainer_boundary", return_value={"ok": True}):
+            with mock.patch("nexus.isolation.verify_appcontainer_boundary", return_value={"ok": True, "child_spawn_denied": True}) as probe:
+                self.assertFalse(coord.enable_live_dispatch_if_verified()["ok"])
+                probe.assert_not_called()
+                coord.auth_reports = {p: dict(provider=p, profile_name="nexus.auth." + p, authentication="signed_in",
+                                              exit_code=0, paid_api_env_stripped=True, credentials_copied=False,
+                                              timed_out=False) for p in coord.adapters}
                 report = coord.enable_live_dispatch_if_verified()
+                self.assertEqual({call.kwargs["provider"] for call in probe.call_args_list}, set(coord.adapters))
                 self.assertTrue(report["ok"])
                 self.assertTrue(coord.dispatch_ready)
                 self.assertIsNotNone(coord._launcher)
+                probe.return_value = {"ok": True}
+                self.assertFalse(coord.enable_live_dispatch_if_verified()["ok"])
+                self.assertFalse(coord.dispatch_ready)
 
     def test_agy_stream_json_and_effort_encoded_flags(self) -> None:
         from nexus.council import extract_stream_text
@@ -84,6 +95,7 @@ class UnifiedIntegrationTests(unittest.TestCase):
         self.assertEqual(Coordinator._effective_state({"state": "available", "paused": True, "cooldown_until": None}, "available", now), "available")
         self.assertEqual(Coordinator._effective_state({"state": "unknown", "paused": False, "cooldown_until": None}, "auth_required", now), "auth_required")
 
+    @unittest.skipUnless(sys.platform == "win32", "asserts Windows %LOCALAPPDATA%\\Temp and drive-root semantics")
     def test_universal_project_context_and_safe_dir_guards(self) -> None:
         from nexus.isolation import is_safe_project_dir
         from nexus.projects import build_context_packet, render_context_prompt, resolve_project_root
@@ -115,7 +127,7 @@ class UnifiedIntegrationTests(unittest.TestCase):
         from nexus.api import create_app
 
         with tempfile.TemporaryDirectory() as tmp:
-            app = create_app(Path(tmp) / "nexus.sqlite3", auto_unlock_live=False, auto_shutdown=False)
+            app = create_app(Path(tmp) / "nexus.sqlite3", auto_unlock_live=False, auto_shutdown=False, require_auth=False)
             client = TestClient(app)
             hb = client.post("/api/lifecycle/heartbeat", json={"client_id": "tab-1"})
             self.assertEqual(hb.status_code, 200)

@@ -3,7 +3,7 @@ import type { ProviderId } from './types';
 export type ReasoningEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 
 /** Exact modes from .nexus/collab/CONTRACT.md (v1). */
-export type ExecutionModeV2 = 'council' | 'parallel_split' | 'failover' | 'single';
+export type ExecutionModeV2 = 'auto' | 'council' | 'parallel_split' | 'failover' | 'single';
 
 export type PresetKey = 'fast' | 'balanced' | 'max_intelligence' | 'custom';
 
@@ -88,6 +88,38 @@ export interface FailoverHop {
   at?: string;
 }
 
+export interface MessageRouting {
+  requested: string;
+  resolved: ExecutionModeV2 | string;
+  reason: string;
+  order?: string[];
+  effort_adjustments?: Record<string, string>;
+}
+
+export interface SynthesisConsensus {
+  score: number;
+  level: string;
+  central?: string | null;
+  outliers?: string[];
+  centrality?: Record<string, number>;
+}
+
+export interface TopicMetadata {
+  shift: boolean;
+  score: number;
+  reason: string;
+  fresh_context: boolean;
+  new_thread_suggested?: boolean;
+}
+
+export interface TopicCheckResult {
+  shift: boolean;
+  score: number;
+  reason: string;
+  enabled: boolean;
+  project_id?: string;
+}
+
 export interface ThreadMessage {
   id: string;
   role: 'user' | 'assistant';
@@ -99,12 +131,22 @@ export interface ThreadMessage {
   simulated?: boolean;
   contributions?: ProviderContribution[];
   synthesisBasis?: string[];
+  routing?: MessageRouting;
+  consensus?: SynthesisConsensus;
+  hedged?: boolean;
+  hedge?: { from: string; to: string; afterMs: number };
+  topic?: TopicMetadata;
+  synthesizer?: string | null;
+  skippedSynthesis?: string | null;
+  degradedSynthesis?: string | null;
   failover?: FailoverHop[];
   diffs?: FileDiffCard[];
   diffSummary?: string;
   source?: 'live_api' | 'plan_fallback';
   dispatchBlockedReason?: string;
   streaming?: boolean;
+  provisional?: boolean;
+  provisionalProvider?: string;
   synthesisStarted?: boolean;
   startedAtMs?: number;
   errorText?: string;

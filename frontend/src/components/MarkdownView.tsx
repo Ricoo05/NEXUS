@@ -2,6 +2,60 @@ import { Fragment, useState } from 'react';
 import { Check, Copy } from 'lucide-react';
 
 const SAFE_URL = /^(https?:\/\/|mailto:)/i;
+const TABLE_SEP_CELL = /^:?-+:?$/;
+
+function splitTableRow(line: string, codeAware = true): string[] {
+  const raw = line.trim();
+  const inner = raw.startsWith('|') ? raw.slice(1) : raw;
+  const trimmed = inner.endsWith('|') && !inner.endsWith('\\|') ? inner.slice(0, -1) : inner;
+  const cells: string[] = [];
+  let cur = '';
+  let inCode = false;
+  for (let idx = 0; idx < trimmed.length; idx++) {
+    const ch = trimmed[idx];
+    if (ch === '\\' && trimmed[idx + 1] === '|') {
+      cur += '|';
+      idx++;
+      continue;
+    }
+    if (ch === '`' && codeAware) {
+      inCode = !inCode;
+      cur += ch;
+      continue;
+    }
+    if (ch === '|' && !inCode) {
+      cells.push(cur.trim());
+      cur = '';
+      continue;
+    }
+    cur += ch;
+  }
+  // An unbalanced backtick would swallow every later pipe in the row into one cell: fall back to plain splitting.
+  if (inCode) return splitTableRow(line, false);
+  cells.push(cur.trim());
+  return cells;
+}
+
+function parseSeparatorRow(line: string): Array<'left' | 'center' | 'right'> | null {
+  if (!line.includes('|')) return null;
+  const cells = splitTableRow(line);
+  if (cells.length === 0 || !cells.every((c) => TABLE_SEP_CELL.test(c))) return null;
+  return cells.map((c) => {
+    const left = c.startsWith(':');
+    const right = c.endsWith(':');
+    if (left && right) return 'center';
+    if (right) return 'right';
+    return 'left';
+  });
+}
+
+function isTableStart(lines: string[], idx: number): boolean {
+  if (idx + 1 >= lines.length) return false;
+  if (!lines[idx].includes('|')) return false;
+  const sep = parseSeparatorRow(lines[idx + 1]);
+  // GFM: the header and the delimiter row must have the same number of cells, otherwise it is just text.
+  return sep !== null && splitTableRow(lines[idx]).length === sep.length;
+}
 
 function highlightCode(code: string, lang: string): React.ReactNode[] {
   const isMarkup = ['json', 'yaml', 'yml', 'toml', 'md'].includes(lang.toLowerCase());
@@ -22,10 +76,10 @@ function highlightCode(code: string, lang: string): React.ReactNode[] {
     if (isMarkup) {
       if (match[1]) cls = 'text-emerald-300/90';
       else if (match[2]) cls = 'text-sky-300';
-      else if (match[3]) cls = 'text-zinc-500 italic';
+      else if (match[3]) cls = 'text-zinc-400 italic';
       else if (match[4]) cls = 'text-amber-300';
     } else {
-      if (match[1]) cls = 'text-zinc-500 italic';
+      if (match[1]) cls = 'text-zinc-400 italic';
       else if (match[2]) cls = 'text-emerald-300/90';
       else if (match[3]) cls = 'text-sky-300';
       else if (match[4]) cls = 'text-amber-300';
@@ -53,8 +107,8 @@ function CodeBlock({ code, lang }: { code: string; lang: string }) {
     }
   };
   return (
-    <div className="my-3 overflow-hidden rounded-lg border border-[#262932] bg-[#101216]">
-      <div className="flex items-center justify-between border-b border-[#20232B] bg-[#15181E] px-3 py-1.5">
+    <div className="my-3 overflow-hidden rounded-lg border border-nx-line2 bg-nx-panel">
+      <div className="flex items-center justify-between border-b border-nx-line bg-nx-raised px-3 py-1.5">
         <span className="font-mono text-[11px] text-zinc-400">{lang || 'text'}</span>
         <button
           type="button"
@@ -74,7 +128,8 @@ function CodeBlock({ code, lang }: { code: string; lang: string }) {
 
 function renderInline(text: string): React.ReactNode[] {
   const parts: React.ReactNode[] = [];
-  const re = /(`[^`]+`|\*\*[^*]+\*\*|_[^_]+_|\[[^\]]+\]\([^)]+\))/g;
+  // _emphasis_ only counts at word edges, so snake_case identifiers (fresh_chat_per_topic) are left intact.
+  const re = /(`[^`]+`|\*\*[^*]+\*\*|(?<![A-Za-z0-9_])_[^_\s](?:[^_]*[^_\s])?_(?![A-Za-z0-9_])|\[[^\]]+\]\([^)]+\))/g;
   let last = 0;
   let m: RegExpExecArray | null;
   let key = 0;
@@ -166,7 +221,7 @@ export function MarkdownView({ content }: { content: string }) {
         i++;
       }
       blocks.push(
-        <blockquote key={`q-${k++}`} className="my-2 border-l-2 border-[#323642] pl-3.5 text-[13.5px] leading-relaxed text-zinc-400">
+        <blockquote key={`q-${k++}`} className="my-2 border-l-2 border-nx-line3 pl-3.5 text-[13.5px] leading-relaxed text-zinc-400">
           {renderInline(qLines.join(' '))}
         </blockquote>
       );
@@ -179,7 +234,7 @@ export function MarkdownView({ content }: { content: string }) {
         i++;
       }
       blocks.push(
-        <ul key={`ul-${k++}`} className="my-2 list-disc space-y-1 pl-5 text-[14px] leading-relaxed text-zinc-200 marker:text-zinc-500">
+        <ul key={`ul-${k++}`} className="my-2 list-disc space-y-1 pl-5 text-[14px] leading-relaxed text-zinc-200 marker:text-zinc-400">
           {items.map((it, idx) => (
             <li key={idx}>{renderInline(it)}</li>
           ))}
@@ -194,11 +249,65 @@ export function MarkdownView({ content }: { content: string }) {
         i++;
       }
       blocks.push(
-        <ol key={`ol-${k++}`} className="my-2 list-decimal space-y-1 pl-5 text-[14px] leading-relaxed text-zinc-200 marker:text-zinc-500">
+        <ol key={`ol-${k++}`} className="my-2 list-decimal space-y-1 pl-5 text-[14px] leading-relaxed text-zinc-200 marker:text-zinc-400">
           {items.map((it, idx) => (
             <li key={idx}>{renderInline(it)}</li>
           ))}
         </ol>
+      );
+      continue;
+    }
+    if (isTableStart(lines, i)) {
+      const headers = splitTableRow(lines[i]);
+      const alignments = parseSeparatorRow(lines[i + 1]) ?? [];
+      i += 2;
+      const bodyRows: string[][] = [];
+      while (
+        i < lines.length &&
+        lines[i].trim() &&
+        lines[i].includes('|') &&
+        !lines[i].startsWith('```') &&
+        !lines[i].startsWith('>') &&
+        !/^#{1,4}\s+/.test(lines[i])
+      ) {
+        bodyRows.push(splitTableRow(lines[i]));
+        i++;
+      }
+      const colCount = Math.max(headers.length, alignments.length, ...bodyRows.map((r) => r.length));
+      blocks.push(
+        <div key={`tbl-${k++}`} className="my-3 overflow-x-auto rounded-lg border border-nx-line2 bg-nx-panel">
+          <table className="w-full border-collapse text-left text-[13px] leading-relaxed">
+            <thead className="border-b border-nx-line2 bg-nx-raised">
+              <tr>
+                {Array.from({ length: colCount }, (_, ci) => (
+                  <th
+                    key={ci}
+                    scope="col"
+                    style={{ textAlign: alignments[ci] ?? 'left' }}
+                    className="px-3 py-2 font-semibold text-zinc-100"
+                  >
+                    {renderInline(headers[ci] ?? '')}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-nx-line">
+              {bodyRows.map((row, ri) => (
+                <tr key={ri} className="hover:bg-white/[0.02]">
+                  {Array.from({ length: colCount }, (_, ci) => (
+                    <td
+                      key={ci}
+                      style={{ textAlign: alignments[ci] ?? 'left' }}
+                      className="px-3 py-2 align-top text-zinc-300"
+                    >
+                      {renderInline(row[ci] ?? '')}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
       );
       continue;
     }
@@ -210,7 +319,8 @@ export function MarkdownView({ content }: { content: string }) {
       !lines[i].startsWith('>') &&
       !/^#{1,4}\s+/.test(lines[i]) &&
       !/^\s*[-*]\s+/.test(lines[i]) &&
-      !/^\s*\d+\.\s+/.test(lines[i])
+      !/^\s*\d+\.\s+/.test(lines[i]) &&
+      !isTableStart(lines, i)
     ) {
       pLines.push(lines[i]);
       i++;
