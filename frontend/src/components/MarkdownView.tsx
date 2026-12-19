@@ -2,9 +2,9 @@ import { Fragment, useState } from 'react';
 import { Check, Copy } from 'lucide-react';
 
 const SAFE_URL = /^(https?:\/\/|mailto:)/i;
-const TABLE_SEP_CELL = /^:?-{2,}:?$/;
+const TABLE_SEP_CELL = /^:?-+:?$/;
 
-function splitTableRow(line: string): string[] {
+function splitTableRow(line: string, codeAware = true): string[] {
   const raw = line.trim();
   const inner = raw.startsWith('|') ? raw.slice(1) : raw;
   const trimmed = inner.endsWith('|') && !inner.endsWith('\\|') ? inner.slice(0, -1) : inner;
@@ -18,7 +18,7 @@ function splitTableRow(line: string): string[] {
       idx++;
       continue;
     }
-    if (ch === '`') {
+    if (ch === '`' && codeAware) {
       inCode = !inCode;
       cur += ch;
       continue;
@@ -30,6 +30,8 @@ function splitTableRow(line: string): string[] {
     }
     cur += ch;
   }
+  // An unbalanced backtick would swallow every later pipe in the row into one cell: fall back to plain splitting.
+  if (inCode) return splitTableRow(line, false);
   cells.push(cur.trim());
   return cells;
 }
@@ -49,7 +51,10 @@ function parseSeparatorRow(line: string): Array<'left' | 'center' | 'right'> | n
 
 function isTableStart(lines: string[], idx: number): boolean {
   if (idx + 1 >= lines.length) return false;
-  return lines[idx].includes('|') && parseSeparatorRow(lines[idx + 1]) !== null;
+  if (!lines[idx].includes('|')) return false;
+  const sep = parseSeparatorRow(lines[idx + 1]);
+  // GFM: the header and the delimiter row must have the same number of cells, otherwise it is just text.
+  return sep !== null && splitTableRow(lines[idx]).length === sep.length;
 }
 
 function highlightCode(code: string, lang: string): React.ReactNode[] {
@@ -123,7 +128,8 @@ function CodeBlock({ code, lang }: { code: string; lang: string }) {
 
 function renderInline(text: string): React.ReactNode[] {
   const parts: React.ReactNode[] = [];
-  const re = /(`[^`]+`|\*\*[^*]+\*\*|_[^_]+_|\[[^\]]+\]\([^)]+\))/g;
+  // _emphasis_ only counts at word edges, so snake_case identifiers (fresh_chat_per_topic) are left intact.
+  const re = /(`[^`]+`|\*\*[^*]+\*\*|(?<![A-Za-z0-9_])_[^_\s](?:[^_]*[^_\s])?_(?![A-Za-z0-9_])|\[[^\]]+\]\([^)]+\))/g;
   let last = 0;
   let m: RegExpExecArray | null;
   let key = 0;
@@ -276,6 +282,7 @@ export function MarkdownView({ content }: { content: string }) {
                 {Array.from({ length: colCount }, (_, ci) => (
                   <th
                     key={ci}
+                    scope="col"
                     style={{ textAlign: alignments[ci] ?? 'left' }}
                     className="px-3 py-2 font-semibold text-zinc-100"
                   >
