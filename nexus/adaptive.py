@@ -175,19 +175,30 @@ _STOPWORDS = frozenset(
 )
 
 
-def _term_counts(text: str) -> dict[str, int]:
+def _term_counts(text: str, ignore: frozenset[str] = frozenset()) -> dict[str, int]:
     counts: dict[str, int] = {}
     for word in _WORD_RE.findall(text or ""):
         w = word.casefold()
-        if w not in _STOPWORDS:
+        if w not in _STOPWORDS and w not in ignore:
             counts[w] = counts.get(w, 0) + 1
     return counts
 
 
-def similarity(a: str, b: str) -> float:
+# Instruction verbs and filler that appear in every kind of conversation. They say what the user wants done, not what it is about,
+# so they must not count as topic overlap ("Explain why Vite ..." vs "... explain checkpoints" is not the same topic).
+_TASK_WORDS = frozenset({
+    "explain", "compare", "write", "fix", "build", "check", "design", "implement", "generate", "audit", "create", "make", "show",
+    "tell", "describe", "summarize", "summarise", "review", "add", "update", "use", "using", "used", "please", "help", "need", "want",
+    "like", "give", "list", "find", "get", "set", "run", "try", "work", "works", "working", "change", "changes", "improve", "refactor",
+    "analyze", "analyse", "test", "tests", "plan", "propose", "suggest", "recommend", "consider", "understand", "question", "answer",
+    "example", "examples", "thing", "things", "way", "ways", "good", "best", "better", "simple", "simpler", "new", "case", "cases",
+})
+
+
+def similarity(a: str, b: str, ignore: frozenset[str] = frozenset()) -> float:
     """Cosine similarity of content-word counts. Calibrated on real NEXUS council answers (see docs/ADAPTIVE.md):
     short factual answers that agree score ~0.5-0.7, long answers on the same topic ~0.2-0.4, unrelated text ~0."""
-    ca, cb = _term_counts(a), _term_counts(b)
+    ca, cb = _term_counts(a, ignore), _term_counts(b, ignore)
     if not ca and not cb:
         return 1.0
     if not ca or not cb:
@@ -298,10 +309,34 @@ def build_synthesis_prompt(
 # ---------------------------------------------------------------------------------------------------------------------
 # Fresh chat per topic
 # ---------------------------------------------------------------------------------------------------------------------
+# Openers that continue the conversation. Question words such as "why" are deliberately NOT here: "Why does my SVG ..." is a new topic
+# (measured on real threads: every prompt starting with "why" that was a new topic was missed while "why" was a cue).
 _FOLLOW_UP_CUES = (
-    "and ", "also ", "then ", "continue", "go on", "keep going", "ok", "okay", "yes", "no ", "why", "how about", "what about", "what if",
-    "it ", "that ", "this ", "those ", "these ", "them ", "same ", "again", "more ", "another ", "instead", "now ", "next", "thanks", "thank you",
+    "and ", "also ", "then ", "continue", "go on", "keep going", "ok", "okay", "yes", "how about", "what about", "what if",
+    "it ", "that ", "those ", "these ", "them ", "same ", "again", "more ", "another ", "instead", "next", "thanks", "thank you",
 )
+
+# Phrases that point back at earlier turns. A prompt containing one is a follow-up even when it shares few words with the thread:
+# "that trade-off", "those three steps", "the files you inspected above", "item 2 in your list", "as we discussed".
+_NOUNS = (r"trade-?offs?|steps?|options?|approach(?:es)?|folders?|directors?ies|directory|files?|comparison|helper|function|list|answers?|"
+          r"plans?|sections?|parts?|points?|issues?|results?|summary|architecture|code|snippets?|ideas?|examples?|changes?|"
+          r"suggestions?|recommendations?|table|diagram|output|error")
+_REFERENCE = re.compile(
+    r"\b(?:that|those|these|this)\s+(?:[\w-]+\s+){0,2}(?:" + _NOUNS + r")\b"
+    r"|\byou(?:'ve|\s+have)?\s+(?:just\s+|already\s+|earlier\s+)?(?:listed|summari[sz]ed|inspected|mentioned|said|wrote|suggested|gave|showed|"
+    r"described|explained|proposed|recommended|found|ran|created|made|generated|produced)\b"
+    r"|\b(?:above|earlier|previously)\b"
+    r"|\b(?:your|the)\s+(?:last|previous|earlier|prior)\s+(?:answer|message|response|reply|suggestion|summary)\b"
+    r"|\b(?:our|the)\s+(?:prior|previous|earlier|last)\s+(?:discussion|conversation|chat)\b"
+    r"|\bas\s+(?:you|we)\s+(?:said|discussed|mentioned)\b"
+    r"|\b(?:item|step|point|option|part|section|number)\s+\d+\b",
+    re.IGNORECASE,
+)
+
+# Similarity below this means "no real overlap". Calibrated on 26 probes of real threads: genuine new topics scored 0.000-0.028,
+# genuine follow-ups without a back-reference scored >= 0.060. The threshold sits in the gap, leaning towards keeping context
+# (a wrongly split thread loses context, a wrongly kept one only costs a few tokens).
+TOPIC_SHIFT_BELOW = 0.04
 
 
 @dataclass(frozen=True)
@@ -331,7 +366,9 @@ def detect_topic_shift(recent_turns: Sequence[str], prompt: str, *, project_chan
         return TopicCheck(False, 1.0, "short message treated as a follow-up")
     if any(lowered.startswith(cue) for cue in _FOLLOW_UP_CUES):
         return TopicCheck(False, 1.0, "follow-up wording")
-    score = similarity(prompt, context)
-    if score < 0.06:
+    if _REFERENCE.search(prompt):
+        return TopicCheck(False, 1.0, "refers back to earlier turns")
+    score = similarity(prompt, context, _TASK_WORDS)
+    if score < TOPIC_SHIFT_BELOW:
         return TopicCheck(True, score, "no overlap with the recent conversation")
     return TopicCheck(False, score, "related to the recent conversation")

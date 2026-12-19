@@ -55,9 +55,19 @@ cancelled members are never counted. A failing save or a corrupt table never aff
 Setting `fresh_chat_per_topic` (default **on**, `PUT /api/v1/settings`). When on, every new message in a thread is compared with the
 thread's last three finished turns (prompt + answer) by `adaptive.detect_topic_shift`:
 
-- different project, or a lexical similarity below 0.06 to the recent conversation -> **new topic**;
-- short messages (< 6 words), follow-up wording ("and", "why", "that", "continue", ...) and anything overlapping the thread are never split.
-  The detector is deliberately conservative: a wrongly kept thread costs a few tokens, a wrongly split one loses context.
+- different project, or a lexical similarity below `TOPIC_SHIFT_BELOW` (0.04) to the recent conversation -> **new topic**. Generic
+  instruction verbs (explain, compare, write, fix, ...) are ignored when measuring overlap;
+- never split: short messages (< 6 words), follow-up openers ("and", "also", "what about", "continue", ...) and prompts that
+  point back at earlier turns ("that trade-off", "those steps", "the files you inspected above", "item 2", "as we discussed").
+  Question words such as "why" are NOT follow-up openers: "Why does my SVG ..." is a new topic.
+- the detector is deliberately conservative: a wrongly kept thread costs a few tokens, a wrongly split one loses context.
+- after a topic change, later follow-ups only ever see the turns from the latest new-topic turn onwards, so the old topic cannot
+  come back through the history.
+
+Calibration: replayed on 26 probes of real threads (13 follow-ups, 13 new topics). First version 17/26 (6 false splits on prompts
+with back-references, 3 misses on prompts starting with "Why"); this version 26/26. Caveat: the fixes were tuned on those same
+cases, the margin to the threshold is thin (highest genuine new-topic score 0.029, threshold 0.04) and the sample is small, so
+treat it as a measured starting point, not a guarantee. Report false splits / misses to tune it further.
 
 On a new topic the message runs **without the old history** (faster, cheaper, unbiased), is stored with
 `topic: {shift, score, reason, fresh_context}` and the `POST /api/threads/{id}/messages` response carries `new_thread_suggested: true`
@@ -65,3 +75,13 @@ so a UI can move the conversation into a new thread. Send `"keep_context": true`
 
 `POST /api/threads/{id}/topic-check {"prompt": "...", "project_id": "..."}` -> `{shift, score, reason, enabled, project_id}` lets a UI
 ask *before* sending (and open a fresh thread itself). `enabled` reports the setting.
+
+## Loopback hardening and cleanup honesty
+
+- `nexus/localguard.py` (outermost middleware): rejects a foreign `Host` header (DNS rebinding) with 400, a cross-site `Origin` on
+  POST/PUT/PATCH/DELETE with 403 (loopback and Tauri origins pass), and request bodies over 1 MiB (declared or chunked) with 413.
+- `topic-check` validates prompt length and `project_id` type/length.
+- If a cancelled worker is still running after the 10 s join (`JOIN_CUT_TIMEOUT_S`), the message is saved with
+  `cleanup: {status: "incomplete", pending_workers: n}`, a `cleanup_incomplete` event is emitted, and live runs in that project are
+  refused with `409 cleanup_pending` until the worker exits (the quarantine lifts itself). Simulated runs are never blocked.
+  Killing the leftover process tree itself is the isolation layer's job (`nexus/isolation.py`).
